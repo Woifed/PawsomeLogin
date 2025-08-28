@@ -1,0 +1,767 @@
+package InfernoDynamics.pawsomeLogin;
+
+import de.mkammerer.argon2.Argon2;
+import de.mkammerer.argon2.Argon2Factory;
+import de.mkammerer.argon2.Argon2Factory.Argon2Types;
+import org.bukkit.*;
+import org.bukkit.block.Block;
+import org.bukkit.command.*;
+import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.Action;
+import org.bukkit.event.player.*;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.util.Vector;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.net.NetworkInterface;
+import java.net.SocketException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.MessageDigest;
+import java.sql.*;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
+
+public class PawsomeLogin extends JavaPlugin implements Listener {
+
+    private String pepper;
+    private World limboWorld;
+    private final Map<UUID, Location> lastLocations = new ConcurrentHashMap<>();
+    private final Map<UUID, ItemStack[]> inventories = new ConcurrentHashMap<>();
+    private final Map<UUID, Block> captchaBlocks = new ConcurrentHashMap<>();
+    private final Map<UUID, Boolean> captchaPassed = new ConcurrentHashMap<>();
+    private final Map<UUID, String> playerState = new ConcurrentHashMap<>();
+    private Map<UUID, PlayerData> playersDataCache = new ConcurrentHashMap<>();
+    private final Map<UUID, Integer> failedLoginAttempts = new ConcurrentHashMap<>();
+    private final Map<UUID, Integer> captchaFailedAttempts = new ConcurrentHashMap<>();
+    private final Argon2 argon2 = Argon2Factory.create(Argon2Types.ARGON2id);
+    private DatabaseManager databaseManager;
+
+    private static class DatabaseManager {
+        private Connection connection;
+
+        public DatabaseManager(String path) throws SQLException {
+            connection = DriverManager.getConnection("jdbc:sqlite:" + path);
+            initializeDatabase();
+        }
+
+        private void initializeDatabase() throws SQLException {
+            try (Statement stmt = connection.createStatement()) {
+                stmt.execute("CREATE TABLE IF NOT EXISTS players (" +
+                        "uuid TEXT PRIMARY KEY, " +
+                        "password_hash TEXT NOT NULL)");
+            }
+        }
+
+        public void insertPlayer(UUID uuid, String passwordHash) throws SQLException {
+            String sql = "INSERT INTO players(uuid, password_hash) VALUES(?,?)";
+            try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
+                pstmt.setString(1, uuid.toString());
+                pstmt.setString(2, passwordHash);
+                pstmt.executeUpdate();
+            }
+        }
+
+        public void updatePlayerPassword(UUID uuid, String newHash) throws SQLException {
+            String sql = "UPDATE players SET password_hash = ? WHERE uuid = ?";
+            try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
+                pstmt.setString(1, newHash);
+                pstmt.setString(2, uuid.toString());
+                pstmt.executeUpdate();
+            }
+        }
+
+        public void deletePlayer(UUID uuid) throws SQLException {
+            String sql = "DELETE FROM players WHERE uuid = ?";
+            try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
+                pstmt.setString(1, uuid.toString());
+                pstmt.executeUpdate();
+            }
+        }
+
+        public String getPasswordHash(UUID uuid) throws SQLException {
+            String sql = "SELECT password_hash FROM players WHERE uuid = ?";
+            try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
+                pstmt.setString(1, uuid.toString());
+                ResultSet rs = pstmt.executeQuery();
+                if (rs.next()) {
+                    return rs.getString("password_hash");
+                }
+            }
+            return null;
+        }
+
+        public Map<UUID, PlayerData> loadAllPlayers() throws SQLException {
+            Map<UUID, PlayerData> players = new HashMap<>();
+            String sql = "SELECT uuid, password_hash FROM players";
+            try (Statement stmt = connection.createStatement();
+                 ResultSet rs = stmt.executeQuery(sql)) {
+                while (rs.next()) {
+                    UUID uuid = UUID.fromString(rs.getString("uuid"));
+                    String hash = rs.getString("password_hash");
+                    players.put(uuid, new PlayerData(hash));
+                }
+            }
+            return players;
+        }
+
+        public void close() throws SQLException {
+            if (connection != null && !connection.isClosed()) {
+                connection.close();
+            }
+        }
+    }
+
+    @Override
+    public void onEnable() {
+        pepper = generateHWID();
+        saveDefaultConfig();
+        setupLimboWorld();
+
+        // Инициализация базы данных
+        try {
+            String dbPath = getDataFolder().getAbsolutePath() + "/players.db";
+            databaseManager = new DatabaseManager(dbPath);
+            playersDataCache = databaseManager.loadAllPlayers();
+        } catch (SQLException e) {
+            getLogger().severe("Database initialization failed: " + e.getMessage());
+            Bukkit.getPluginManager().disablePlugin(this);
+            return;
+        }
+
+        getServer().getPluginManager().registerEvents(this, this);
+        Objects.requireNonNull(getCommand("register")).setExecutor(this);
+        Objects.requireNonNull(getCommand("login")).setExecutor(this);
+        Objects.requireNonNull(getCommand("resetpassword")).setExecutor(this);
+        Objects.requireNonNull(getCommand("changepassword")).setExecutor(this);
+    }
+
+    @Override
+    public void onDisable() {
+        if (databaseManager != null) {
+            try {
+                databaseManager.close();
+            } catch (SQLException e) {
+                getLogger().severe("Failed to close database: " + e.getMessage());
+            }
+        }
+    }
+
+    private void setupLimboWorld() {
+        limboWorld = Bukkit.getWorld("limbo");
+        if (limboWorld == null) {
+            WorldCreator wc = new WorldCreator("limbo");
+            wc.type(WorldType.FLAT);
+            wc.generateStructures(false);
+            wc.generatorSettings("{\"layers\": [{\"block\": \"air\", \"height\": 1}], \"biome\":\"plains\"}");
+            limboWorld = Bukkit.createWorld(wc);
+            limboWorld.setGameRule(GameRule.DO_MOB_SPAWNING, false);
+            limboWorld.setGameRule(GameRule.DO_DAYLIGHT_CYCLE, false);
+            limboWorld.setGameRule(GameRule.DO_WEATHER_CYCLE, false);
+            limboWorld.getBlockAt(0, 63, 0).setType(Material.BARRIER);
+        }
+    }
+
+    @EventHandler
+    public void onPlayerMove(PlayerMoveEvent event) {
+        Player player = event.getPlayer();
+        UUID uuid = player.getUniqueId();
+
+        if (player.getWorld().equals(limboWorld) &&
+                !captchaPassed.getOrDefault(uuid, false)) {
+
+            Location from = event.getFrom();
+            Location to = event.getTo();
+
+            if (to != null && (from.getX() != to.getX()
+                    || from.getY() != to.getY()
+                    || from.getZ() != to.getZ())) {
+                event.setCancelled(true);
+            }
+        }
+    }
+
+    @EventHandler
+    public void onPlayerJoin(PlayerJoinEvent event) {
+        Player player = event.getPlayer();
+        UUID uuid = player.getUniqueId();
+
+        if (playersDataCache.containsKey(uuid)) {
+            playerState.put(uuid, "REGISTERED");
+        } else {
+            playerState.put(uuid, "UNREGISTERED");
+        }
+
+        if ("AUTHENTICATED".equals(playerState.get(uuid))) {
+            return;
+        }
+
+        if (!player.getWorld().equals(limboWorld)) {
+            savePlayerState(player);
+        }
+
+        teleportToLimbo(player);
+        createCaptcha(player);
+    }
+
+    private void savePlayerState(Player player) {
+        lastLocations.put(player.getUniqueId(), player.getLocation());
+        inventories.put(player.getUniqueId(), player.getInventory().getContents());
+    }
+
+    private void teleportToLimbo(Player player) {
+        Location loc = new Location(limboWorld, 0.5, 64, 0.5);
+
+        loc.setYaw(180);
+        loc.setPitch(0);
+
+        player.teleport(loc);
+        player.getInventory().clear();
+
+        for (Player onlinePlayer : Bukkit.getOnlinePlayers()) {
+            if (onlinePlayer == player) continue;
+            onlinePlayer.hidePlayer(this, player);
+            player.hidePlayer(this, onlinePlayer);
+        }
+
+        new BukkitRunnable() {
+            @Override
+            public void run() {
+                if (player.isOnline()) {
+                    String state = playerState.get(player.getUniqueId());
+
+                    if (state == null) {
+                        player.sendMessage(ChatColor.YELLOW + "Пожалуйста, зарегистрируйтесь или войдите!");
+                    } else if ("REGISTERED".equals(state)) {
+                        player.sendMessage(ChatColor.YELLOW + "Вы уже зарегистрированы! Используйте /login для входа");
+                    } else if ("UNREGISTERED".equals(state)) {
+                        player.sendMessage(ChatColor.YELLOW + "Пожалуйста, зарегистрируйтесь с помощью /register");
+                    } else {
+                        player.sendMessage(ChatColor.YELLOW + "Добро пожаловать!");
+                    }
+                }
+            }
+        }.runTaskLater(this, 60);
+    }
+
+    private void createCaptcha(Player player) {
+        Location loc = player.getLocation();
+        List<Block> blocks = new ArrayList<>();
+        captchaFailedAttempts.put(player.getUniqueId(), 0);
+
+        blocks.add(loc.clone().add(3, 1, 0).getBlock());
+        blocks.add(loc.clone().add(-3, 1, 0).getBlock());
+        blocks.add(loc.clone().add(0, 1, 3).getBlock());
+        blocks.add(loc.clone().add(0, 1, -3).getBlock());
+        blocks.add(loc.clone().add(2, 1, 2).getBlock());
+        blocks.add(loc.clone().add(2, 1, -2).getBlock());
+        blocks.add(loc.clone().add(-2, 1, 2).getBlock());
+        blocks.add(loc.clone().add(-2, 1, -2).getBlock());
+
+        for (Block block : blocks) {
+            block.setType(Material.GOLD_BLOCK);
+        }
+
+        Block captchaBlock = blocks.get(ThreadLocalRandom.current().nextInt(blocks.size()));
+        captchaBlocks.put(player.getUniqueId(), captchaBlock);
+        captchaPassed.put(player.getUniqueId(), false);
+
+        showParticles(player, captchaBlock);
+    }
+
+    private void showParticles(Player player, Block block) {
+        new BukkitRunnable() {
+            @Override
+            public void run() {
+                if (!player.isOnline() || captchaPassed.getOrDefault(player.getUniqueId(), true)) {
+                    cancel();
+                    return;
+                }
+
+                Location partLoc = block.getLocation().add(0.5, 1.5, 0.5);
+                player.spawnParticle(
+                        Particle.DUST,
+                        partLoc,
+                        10,
+                        0.3, 0.3, 0.3,
+                        1,
+                        new Particle.DustOptions(Color.RED, 1.0f)
+                );
+            }
+        }.runTaskTimer(this, 0, 10);
+    }
+
+    @EventHandler
+    public void onPlayerInteract(PlayerInteractEvent event) {
+        Player player = event.getPlayer();
+        UUID uuid = player.getUniqueId();
+
+        if (!player.getWorld().equals(limboWorld) ||
+                captchaPassed.getOrDefault(uuid, true)) {
+            return;
+        }
+
+        if (event.getAction() == Action.RIGHT_CLICK_BLOCK) {
+            Block clicked = event.getClickedBlock();
+            Block captchaBlock = captchaBlocks.get(uuid);
+
+            if (clicked != null && clicked.equals(captchaBlock)) {
+                captchaPassed.put(uuid, true);
+                String state = playerState.get(uuid);
+                if ("REGISTERED".equals(state)) {
+                    player.sendMessage(ChatColor.GREEN + "Капча пройдена! Используйте /login для входа");
+                } else {
+                    player.sendMessage(ChatColor.GREEN + "Капча пройдена! Используйте /register для регистрации");
+                }
+                captchaFailedAttempts.remove(uuid);
+            } else {
+                int fails = captchaFailedAttempts.getOrDefault(uuid, 0) + 1;
+                captchaFailedAttempts.put(uuid, fails);
+
+                if (fails >= 3) {
+                    player.kickPlayer(ChatColor.RED + "Слишком много неудачных попыток прохождения капчи!");
+                    captchaFailedAttempts.remove(uuid);
+                    captchaBlocks.remove(uuid);
+                    captchaPassed.remove(uuid);
+                } else {
+                    player.sendMessage(ChatColor.RED + "Неправильный блок! Попыток: " + fails + "/3");
+                }
+            }
+        }
+    }
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+        if (!(sender instanceof Player)) {
+            sender.sendMessage(ChatColor.RED + "Только для игроков!");
+            return true;
+        }
+
+        Player player = (Player) sender;
+        String cmdName = cmd.getName().toLowerCase();
+
+        switch (cmdName) {
+            case "register":
+                return handleRegister(player, args);
+            case "login":
+                return handleLogin(player, args);
+            case "resetpassword":
+                return handleResetPassword(player, args);
+            case "changepassword":
+                return handleChangePassword(player, args);
+            default:
+                return false;
+        }
+    }
+
+    private boolean handleRegister(Player player, String[] args) {
+        UUID uuid = player.getUniqueId();
+
+        if (!captchaPassed.getOrDefault(uuid, false)) {
+            player.sendMessage(ChatColor.RED + "Сначала пройдите капчу!");
+            return true;
+        }
+
+        if (args.length < 2) {
+            player.sendMessage(ChatColor.RED + "Использование: /register <пароль> <подтверждение>");
+            return true;
+        }
+
+        if (!args[0].equals(args[1])) {
+            player.sendMessage(ChatColor.RED + "Пароли не совпадают!");
+            return true;
+        }
+
+        if (args[0].length() < 5) {
+            player.sendMessage(ChatColor.RED + "Пароль должен быть не менее 5 символов!");
+            return true;
+        }
+
+        if (playersDataCache.containsKey(uuid)) {
+            player.sendMessage(ChatColor.RED + "Вы уже зарегистрированы!");
+            return true;
+        }
+
+        registerPlayer(player, args[0]);
+        return true;
+    }
+
+    private boolean handleLogin(Player player, String[] args) {
+        UUID uuid = player.getUniqueId();
+
+        if (!captchaPassed.getOrDefault(uuid, false)) {
+            player.sendMessage(ChatColor.RED + "Сначала пройдите капчу!");
+            return true;
+        }
+
+        if (args.length < 1) {
+            player.sendMessage(ChatColor.RED + "Использование: /login <пароль>");
+            return true;
+        }
+
+        PlayerData data = playersDataCache.get(uuid);
+        if (data == null) {
+            player.sendMessage(ChatColor.RED + "Сначала зарегистрируйтесь!");
+            return true;
+        }
+
+        if (verifyPassword(args[0], data.passwordHash)) {
+            restorePlayer(player);
+            player.sendMessage(ChatColor.GREEN + "Вход выполнен успешно!");
+            failedLoginAttempts.remove(uuid);
+            return true;
+        }
+
+        int attempts = failedLoginAttempts.getOrDefault(uuid, 0) + 1;
+        failedLoginAttempts.put(uuid, attempts);
+
+        if (attempts >= 3) {
+            player.kickPlayer(ChatColor.RED + "Слишком много неудачных попыток входа!");
+            failedLoginAttempts.remove(uuid);
+        } else {
+            player.sendMessage(ChatColor.RED + "Неверный пароль! Попыток: " + attempts + "/3");
+        }
+        return true;
+    }
+
+    private boolean handleResetPassword(Player player, String[] args) {
+        if (!player.hasPermission("auth.resetpassword")) {
+            player.sendMessage(ChatColor.RED + "Нет прав!");
+            return true;
+        }
+
+        if (args.length < 1) {
+            player.sendMessage(ChatColor.RED + "Использование: /resetpassword <игрок>");
+            return true;
+        }
+
+        resetPassword(args[0]);
+        player.sendMessage(ChatColor.GREEN + "Пароль для " + args[0] + " сброшен!");
+        return true;
+    }
+
+    private boolean handleChangePassword(Player player, String[] args) {
+        UUID uuid = player.getUniqueId();
+
+        if (!"AUTHENTICATED".equals(playerState.get(uuid))) {
+            player.sendMessage(ChatColor.RED + "Вы должны быть авторизованы!");
+            return true;
+        }
+
+        if (args.length < 3) {
+            player.sendMessage(ChatColor.RED + "Использование: /changepassword <старый_пароль> <новый_пароль> <подтверждение>");
+            return true;
+        }
+
+        PlayerData data = playersDataCache.get(uuid);
+        if (data == null) {
+            player.sendMessage(ChatColor.RED + "Вы не зарегистрированы!");
+            return true;
+        }
+
+        if (!verifyPassword(args[0], data.passwordHash)) {
+            player.sendMessage(ChatColor.RED + "Неверный старый пароль!");
+            return true;
+        }
+
+        if (!args[1].equals(args[2])) {
+            player.sendMessage(ChatColor.RED + "Новые пароли не совпадают!");
+            return true;
+        }
+
+        if (args[1].length() < 5) {
+            player.sendMessage(ChatColor.RED + "Новый пароль слишком короткий!");
+            return true;
+        }
+
+        String newHash = hashPassword(args[1]);
+        playersDataCache.put(uuid, new PlayerData(newHash));
+        try {
+            databaseManager.updatePlayerPassword(uuid, newHash);
+        } catch (SQLException e) {
+            player.sendMessage(ChatColor.RED + "Ошибка изменения пароля!");
+            getLogger().severe("Password update failed: " + e.getMessage());
+            return true;
+        }
+
+        player.sendMessage(ChatColor.GREEN + "Пароль успешно изменен!");
+        return true;
+    }
+
+    private void registerPlayer(Player player, String password) {
+        UUID uuid = player.getUniqueId();
+        String hash = hashPassword(password);
+
+        try {
+            databaseManager.insertPlayer(uuid, hash);
+        } catch (SQLException e) {
+            player.sendMessage(ChatColor.RED + "Ошибка регистрации!");
+            getLogger().severe("Player registration failed: " + e.getMessage());
+            return;
+        }
+
+        playersDataCache.put(uuid, new PlayerData(hash));
+        playerState.put(uuid, "REGISTERED");
+        restorePlayer(player);
+        player.sendMessage(ChatColor.GREEN + "Регистрация успешна! Добро пожаловать!");
+    }
+
+    private void restorePlayer(Player player) {
+        UUID uuid = player.getUniqueId();
+        Location loc = lastLocations.get(uuid);
+        World targetWorld = null;
+        Location targetLocation = null;
+
+        if (loc != null && loc.getWorld() != null && !loc.getWorld().equals(limboWorld)) {
+            targetWorld = loc.getWorld();
+            targetLocation = loc;
+        }
+
+        if (targetLocation == null) {
+            for (World world : Bukkit.getWorlds()) {
+                if (!world.equals(limboWorld)) {
+                    targetWorld = world;
+                    targetLocation = targetWorld.getSpawnLocation();
+                    break;
+                }
+            }
+        }
+
+        if (targetWorld != null && targetLocation != null) {
+            player.teleport(targetLocation);
+        } else {
+            getLogger().warning("Не удалось найти мир для телепортации!");
+        }
+
+        ItemStack[] inv = inventories.get(uuid);
+        if (inv != null) {
+            player.getInventory().setContents(inv);
+        }
+
+        for (Player onlinePlayer : Bukkit.getOnlinePlayers()) {
+            if (onlinePlayer == player) continue;
+            onlinePlayer.showPlayer(this, player);
+            player.showPlayer(this, onlinePlayer);
+        }
+
+        playerState.put(uuid, "AUTHENTICATED");
+
+        lastLocations.remove(uuid);
+        inventories.remove(uuid);
+        captchaBlocks.remove(uuid);
+        captchaPassed.remove(uuid);
+    }
+
+    private void resetPassword(String username) {
+        for (UUID uuid : playersDataCache.keySet()) {
+            Player player = Bukkit.getPlayer(uuid);
+            if (player != null && player.getName().equalsIgnoreCase(username)) {
+                try {
+                    databaseManager.deletePlayer(uuid);
+                } catch (SQLException e) {
+                    getLogger().severe("Password reset failed: " + e.getMessage());
+                    return;
+                }
+                playersDataCache.remove(uuid);
+                return;
+            }
+        }
+    }
+
+    private String hashPassword(String password) {
+        try {
+            String data = password + pepper;
+            return argon2.hash(4, 65536, 1, data.toCharArray());
+        } catch (Exception e) {
+            throw new RuntimeException("Argon2 hashing error", e);
+        }
+    }
+
+    private boolean verifyPassword(String password, String hash) {
+        try {
+            String data = password + pepper;
+            return argon2.verify(hash, data.toCharArray());
+        } catch (Exception e) {
+            getLogger().warning("Password verification failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    @EventHandler
+    public void onPlayerCommand(PlayerCommandPreprocessEvent event) {
+        Player player = event.getPlayer();
+        if (!player.getWorld().equals(limboWorld)) return;
+
+        String cmd = event.getMessage().split(" ")[0].substring(1);
+        if (cmd.equalsIgnoreCase("register") ||
+                cmd.equalsIgnoreCase("login") ||
+                cmd.equalsIgnoreCase("resetpassword") ||
+                cmd.equalsIgnoreCase("changepassword")) {
+            return;
+        }
+
+        event.setCancelled(true);
+        String state = playerState.get(player.getUniqueId());
+
+        if ("REGISTERED".equals(state)) {
+            player.sendMessage(ChatColor.RED + "Пожалуйста, войдите с помощью /login <пароль>");
+        } else {
+            player.sendMessage(ChatColor.RED + "Пожалуйста, зарегистрируйтесь с помощью /register <пароль> <подтверждение>");
+        }
+    }
+
+    @EventHandler
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        Player player = event.getPlayer();
+        UUID uuid = player.getUniqueId();
+        captchaBlocks.remove(uuid);
+        captchaPassed.remove(uuid);
+    }
+
+    private static class PlayerData {
+        final String passwordHash;
+
+        PlayerData(String passwordHash) {
+            this.passwordHash = passwordHash;
+        }
+    }
+
+    private String generateHWID() {
+        try {
+            String macAddresses = getMacAddresses();
+            String diskSerial = getDiskSerial();
+
+            String osName = System.getProperty("os.name");
+            String osArch = System.getProperty("os.arch");
+
+            String hwidData = macAddresses + diskSerial;
+
+            if (hwidData.isEmpty() || hwidData.equals("no-macno-disk")) {
+                hwidData = osName + osArch + getFallbackId();
+            }
+
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(hwidData.getBytes(StandardCharsets.UTF_8));
+            return Base64.getEncoder().encodeToString(hash).substring(0, 32);
+        } catch (Exception e) {
+            getLogger().warning("HWID generation error: " + e.getMessage());
+            return String.valueOf(System.currentTimeMillis());
+        }
+    }
+
+    private String getMacAddresses() {
+        try {
+            List<String> macList = new ArrayList<>();
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+
+            while (interfaces.hasMoreElements()) {
+                NetworkInterface ni = interfaces.nextElement();
+                if (isValidInterface(ni)) {
+                    byte[] mac = ni.getHardwareAddress();
+                    if (mac != null && mac.length > 0) {
+                        macList.add(bytesToHex(mac));
+                    }
+                }
+            }
+
+            Collections.sort(macList);
+            return String.join("", macList);
+        } catch (Exception e) {
+            return "no-mac";
+        }
+    }
+
+    private boolean isValidInterface(NetworkInterface ni) throws SocketException {
+        return !ni.isLoopback() &&
+                ni.isUp() &&
+                !ni.isVirtual() &&
+                !ni.getName().contains("docker") &&
+                !ni.getName().contains("veth");
+    }
+
+    private String bytesToHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder();
+        for (byte b : bytes) {
+            sb.append(String.format("%02X", b));
+        }
+        return sb.toString();
+    }
+
+    private String getDiskSerial() {
+        String os = System.getProperty("os.name").toLowerCase();
+
+        try {
+            if (os.contains("win")) {
+                return getWindowsDiskSerial();
+            } else if (os.contains("nix") || os.contains("nux") || os.contains("mac")) {
+                return getUnixDiskSerial();
+            }
+        } catch (Exception e) {
+        }
+        return "no-disk";
+    }
+
+    private String getWindowsDiskSerial() throws IOException {
+        Process process = Runtime.getRuntime().exec(
+                new String[]{"wmic", "path", "win32_physicalmedia", "get", "serialnumber"}
+        );
+
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_16LE))) {
+
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.trim().length() > 0 && !line.contains("SerialNumber")) {
+                    return line.trim();
+                }
+            }
+        }
+        return "no-disk";
+    }
+
+    private String getUnixDiskSerial() throws IOException {
+        String[] commands = {
+                "/bin/sh", "-c",
+                "lsblk -d -o serial 2>/dev/null | grep -v '^$' | head -1 || " +
+                        "hdparm -I /dev/sda 2>/dev/null | grep 'Serial Number' | awk '{print $3}' || " +
+                        "system_profiler SPSerialATADataType | awk '/Serial Number:/{print $3}' | head -1"
+        };
+
+        Process process = Runtime.getRuntime().exec(commands);
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(process.getInputStream()))) {
+
+            String serial = reader.readLine();
+            return serial != null ? serial.trim() : "no-disk";
+        }
+    }
+
+    private String getFallbackId() {
+        Path path = Paths.get(getDataFolder().getAbsolutePath(), "hwid_fallback.cfg");
+        try {
+            if (Files.exists(path)) {
+                return new String(Files.readAllBytes(path));
+            }
+
+            String newId = UUID.randomUUID().toString();
+            Files.createDirectories(path.getParent());
+            Files.write(path, newId.getBytes());
+            return newId;
+
+        } catch (IOException e) {
+            return "fb-" + System.currentTimeMillis();
+        }
+    }
+}

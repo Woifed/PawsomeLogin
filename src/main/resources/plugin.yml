@@ -1,0 +1,17 @@
+name: PawsomeLogin
+version: '1.0-SNAPSHOT'
+main: InfernoDynamics.pawsomeLogin.PawsomeLogin
+api-version: '1.21'
+commands:
+  register:
+    description: Register new account
+  login:
+    description: Login to account
+  changepassword:
+    description: Change password
+  resetpassword:
+    description: Reset player's password
+    permission: auth.resetpassword
+permissions:
+  auth.resetpassword:
+    default: op
