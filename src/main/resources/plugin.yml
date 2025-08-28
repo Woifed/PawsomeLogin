@@ -5,8 +5,10 @@ api-version: '1.21'
 commands:
   register:
     description: Register new account
+    aliases: [reg]
   login:
     description: Login to account
+    aliases: [l]
   changepassword:
     description: Change password
   resetpassword:

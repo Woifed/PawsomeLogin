@@ -33,6 +33,7 @@ import java.sql.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.logging.Logger;
 
 public class PawsomeLogin extends JavaPlugin implements Listener {
 
@@ -130,7 +131,16 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         saveDefaultConfig();
         setupLimboWorld();
 
-        // Инициализация базы данных
+        Logger consoleLogger = Bukkit.getLogger();
+        consoleLogger.setFilter(record -> {
+            String message = record.getMessage();
+            if (message.contains("/login") || message.contains("/register") ||
+                    message.contains("/changepassword") || message.contains("/resetpassword")) {
+                return false;
+            }
+            return true;
+        });
+
         try {
             String dbPath = getDataFolder().getAbsolutePath() + "/players.db";
             databaseManager = new DatabaseManager(dbPath);
@@ -565,17 +575,14 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     }
 
     private void resetPassword(String username) {
-        for (UUID uuid : playersDataCache.keySet()) {
-            Player player = Bukkit.getPlayer(uuid);
-            if (player != null && player.getName().equalsIgnoreCase(username)) {
-                try {
-                    databaseManager.deletePlayer(uuid);
-                } catch (SQLException e) {
-                    getLogger().severe("Password reset failed: " + e.getMessage());
-                    return;
-                }
+        OfflinePlayer offlinePlayer = Bukkit.getOfflinePlayer(username);
+        UUID uuid = offlinePlayer.getUniqueId();
+        if (playersDataCache.containsKey(uuid)) {
+            try {
+                databaseManager.deletePlayer(uuid);
                 playersDataCache.remove(uuid);
-                return;
+            } catch (SQLException e) {
+                getLogger().severe("Password reset failed: " + e.getMessage());
             }
         }
     }
