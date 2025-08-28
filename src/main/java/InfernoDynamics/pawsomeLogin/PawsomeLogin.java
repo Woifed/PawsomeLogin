@@ -6,8 +6,6 @@ import de.mkammerer.argon2.Argon2Factory.Argon2Types;
 import org.bukkit.*;
 import org.bukkit.block.Block;
 import org.bukkit.command.*;
-import org.bukkit.configuration.file.FileConfiguration;
-import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
@@ -34,6 +32,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
 
 public class PawsomeLogin extends JavaPlugin implements Listener {
 
@@ -49,6 +48,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     private final Map<UUID, Integer> captchaFailedAttempts = new ConcurrentHashMap<>();
     private final Argon2 argon2 = Argon2Factory.create(Argon2Types.ARGON2id);
     private DatabaseManager databaseManager;
+    private final Pattern passwordPattern = Pattern.compile("^(?=.*[A-Za-z])(?=.*\\d).{5,}$");
 
     private static class DatabaseManager {
         private Connection connection;
@@ -128,18 +128,28 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     @Override
     public void onEnable() {
         pepper = generateHWID();
-        saveDefaultConfig();
         setupLimboWorld();
 
-        Logger consoleLogger = Bukkit.getLogger();
-        consoleLogger.setFilter(record -> {
+        java.util.logging.Filter filter = record -> {
             String message = record.getMessage();
-            if (message.contains("/login") || message.contains("/register") ||
-                    message.contains("/changepassword") || message.contains("/resetpassword")) {
-                return false;
+            if (message != null) {
+                String lowerMessage = message.toLowerCase();
+                if (lowerMessage.contains("/login") ||
+                        lowerMessage.contains("/l") ||
+                        lowerMessage.contains("/register") ||
+                        lowerMessage.contains("/reg") ||
+                        lowerMessage.contains("/changepassword") ||
+                        lowerMessage.contains("/resetpassword")) {
+                    return false;
+                }
             }
             return true;
-        });
+        };
+
+        Logger rootLogger = Logger.getLogger("");
+        rootLogger.setFilter(filter);
+        Bukkit.getLogger().setFilter(filter);
+        getLogger().setFilter(filter);
 
         try {
             String dbPath = getDataFolder().getAbsolutePath() + "/players.db";
@@ -160,6 +170,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
     @Override
     public void onDisable() {
+        Bukkit.getScheduler().cancelTasks(this);
         if (databaseManager != null) {
             try {
                 databaseManager.close();
@@ -362,17 +373,16 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         Player player = (Player) sender;
         String cmdName = cmd.getName().toLowerCase();
 
-        switch (cmdName) {
-            case "register":
-                return handleRegister(player, args);
-            case "login":
-                return handleLogin(player, args);
-            case "resetpassword":
-                return handleResetPassword(player, args);
-            case "changepassword":
-                return handleChangePassword(player, args);
-            default:
-                return false;
+        if (cmdName.equals("register") || cmdName.equals("reg")) {
+            return handleRegister(player, args);
+        } else if (cmdName.equals("login") || cmdName.equals("l")) {
+            return handleLogin(player, args);
+        } else if (cmdName.equals("resetpassword")) {
+            return handleResetPassword(player, args);
+        } else if (cmdName.equals("changepassword")) {
+            return handleChangePassword(player, args);
+        } else {
+            return false;
         }
     }
 
@@ -396,6 +406,11 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
         if (args[0].length() < 5) {
             player.sendMessage(ChatColor.RED + "Пароль должен быть не менее 5 символов!");
+            return true;
+        }
+
+        if (!passwordPattern.matcher(args[0]).matches()) {
+            player.sendMessage(ChatColor.RED + "Пароль должен содержать буквы и цифры!");
             return true;
         }
 
@@ -496,13 +511,18 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             return true;
         }
 
+        if (!passwordPattern.matcher(args[1]).matches()) {
+            player.sendMessage(ChatColor.RED + "Новый пароль должен содержать буквы и цифры!");
+            return true;
+        }
+
         String newHash = hashPassword(args[1]);
         playersDataCache.put(uuid, new PlayerData(newHash));
         try {
             databaseManager.updatePlayerPassword(uuid, newHash);
         } catch (SQLException e) {
             player.sendMessage(ChatColor.RED + "Ошибка изменения пароля!");
-            getLogger().severe("Password update failed: " + e.getMessage());
+            getLogger().severe("Password update failed for " + uuid + ": " + e.getMessage());
             return true;
         }
 
@@ -512,20 +532,22 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
     private void registerPlayer(Player player, String password) {
         UUID uuid = player.getUniqueId();
-        String hash = hashPassword(password);
-
-        try {
-            databaseManager.insertPlayer(uuid, hash);
-        } catch (SQLException e) {
-            player.sendMessage(ChatColor.RED + "Ошибка регистрации!");
-            getLogger().severe("Player registration failed: " + e.getMessage());
-            return;
-        }
-
-        playersDataCache.put(uuid, new PlayerData(hash));
-        playerState.put(uuid, "REGISTERED");
-        restorePlayer(player);
-        player.sendMessage(ChatColor.GREEN + "Регистрация успешна! Добро пожаловать!");
+        Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+            String hash = hashPassword(password);
+            try {
+                databaseManager.insertPlayer(uuid, hash);
+                Bukkit.getScheduler().runTask(this, () -> {
+                    playersDataCache.put(uuid, new PlayerData(hash));
+                    playerState.put(uuid, "REGISTERED");
+                    restorePlayer(player);
+                    player.sendMessage(ChatColor.GREEN + "Регистрация успешна! Добро пожаловать!");
+                });
+            } catch (SQLException e) {
+                getLogger().severe("Player registration failed for " + uuid + ": " + e.getMessage());
+                Bukkit.getScheduler().runTask(this, () ->
+                        player.sendMessage(ChatColor.RED + "Ошибка регистрации!"));
+            }
+        });
     }
 
     private void restorePlayer(Player player) {
@@ -534,9 +556,11 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         World targetWorld = null;
         Location targetLocation = null;
 
-        if (loc != null && loc.getWorld() != null && !loc.getWorld().equals(limboWorld)) {
-            targetWorld = loc.getWorld();
-            targetLocation = loc;
+        if (loc != null && loc.getWorld() != null) {
+            targetWorld = Bukkit.getWorld(loc.getWorld().getName());
+            if (targetWorld != null && !targetWorld.equals(limboWorld)) {
+                targetLocation = loc;
+            }
         }
 
         if (targetLocation == null) {
@@ -582,7 +606,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                 databaseManager.deletePlayer(uuid);
                 playersDataCache.remove(uuid);
             } catch (SQLException e) {
-                getLogger().severe("Password reset failed: " + e.getMessage());
+                getLogger().severe("Password reset failed for " + uuid + ": " + e.getMessage());
             }
         }
     }
@@ -611,11 +635,11 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         Player player = event.getPlayer();
         if (!player.getWorld().equals(limboWorld)) return;
 
-        String cmd = event.getMessage().split(" ")[0].substring(1);
-        if (cmd.equalsIgnoreCase("register") ||
-                cmd.equalsIgnoreCase("login") ||
-                cmd.equalsIgnoreCase("resetpassword") ||
-                cmd.equalsIgnoreCase("changepassword")) {
+        String cmd = event.getMessage().split(" ")[0].substring(1).toLowerCase();
+        if (cmd.equals("register") || cmd.equals("reg") ||
+                cmd.equals("login") || cmd.equals("l") ||
+                cmd.equals("resetpassword") ||
+                cmd.equals("changepassword")) {
             return;
         }
 
@@ -633,8 +657,13 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     public void onPlayerQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
+        lastLocations.remove(uuid);
+        inventories.remove(uuid);
         captchaBlocks.remove(uuid);
         captchaPassed.remove(uuid);
+        playerState.remove(uuid);
+        failedLoginAttempts.remove(uuid);
+        captchaFailedAttempts.remove(uuid);
     }
 
     private static class PlayerData {
