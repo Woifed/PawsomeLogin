@@ -34,6 +34,11 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
 
+// Добавленные импорты для Log4J
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.config.Configuration;
+
 public class PawsomeLogin extends JavaPlugin implements Listener {
 
     private String pepper;
@@ -49,6 +54,9 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     private final Argon2 argon2 = Argon2Factory.create(Argon2Types.ARGON2id);
     private DatabaseManager databaseManager;
     private final Pattern passwordPattern = Pattern.compile("^(?=.*[A-Za-z])(?=.*\\d).{5,}$");
+
+    // Добавлено поле для фильтра Log4J
+    private Log4JFilter log4JFilter;
 
     private static class DatabaseManager {
         private Connection connection;
@@ -152,6 +160,17 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         getLogger().setFilter(filter);
 
         try {
+            LoggerContext ctx = (LoggerContext) LogManager.getContext(false);
+            Configuration config = ctx.getConfiguration();
+            log4JFilter = new Log4JFilter();
+            config.addFilter(log4JFilter);
+            ctx.updateLoggers(config);
+            getLogger().info("Log4J filter registered successfully");
+        } catch (Exception e) {
+            getLogger().warning("Failed to register Log4J filter: " + e.getMessage());
+        }
+
+        try {
             String dbPath = getDataFolder().getAbsolutePath() + "/players.db";
             databaseManager = new DatabaseManager(dbPath);
             playersDataCache = databaseManager.loadAllPlayers();
@@ -171,6 +190,19 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     @Override
     public void onDisable() {
         Bukkit.getScheduler().cancelTasks(this);
+
+        // Удаление Log4J фильтра
+        if (log4JFilter != null) {
+            try {
+                LoggerContext ctx = (LoggerContext) LogManager.getContext(false);
+                Configuration config = ctx.getConfiguration();
+                config.removeFilter(log4JFilter);
+                ctx.updateLoggers(config);
+            } catch (Exception e) {
+                getLogger().warning("Failed to remove Log4J filter: " + e.getMessage());
+            }
+        }
+
         if (databaseManager != null) {
             try {
                 databaseManager.close();
@@ -179,6 +211,9 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             }
         }
     }
+
+    // Остальной код класса без изменений
+    // ... (setupLimboWorld, savePlayerState, teleportToLimbo, createCaptcha, showParticles, etc.)
 
     private void setupLimboWorld() {
         limboWorld = Bukkit.getWorld("limbo");
