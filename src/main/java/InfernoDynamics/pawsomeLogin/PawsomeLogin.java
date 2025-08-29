@@ -212,9 +212,6 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         }
     }
 
-    // Остальной код класса без изменений
-    // ... (setupLimboWorld, savePlayerState, teleportToLimbo, createCaptcha, showParticles, etc.)
-
     private void setupLimboWorld() {
         limboWorld = Bukkit.getWorld("limbo");
         if (limboWorld == null) {
@@ -296,17 +293,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             @Override
             public void run() {
                 if (player.isOnline()) {
-                    String state = playerState.get(player.getUniqueId());
-
-                    if (state == null) {
-                        player.sendMessage(ChatColor.YELLOW + "Пожалуйста, зарегистрируйтесь или войдите!");
-                    } else if ("REGISTERED".equals(state)) {
-                        player.sendMessage(ChatColor.YELLOW + "Вы уже зарегистрированы! Используйте /login для входа");
-                    } else if ("UNREGISTERED".equals(state)) {
-                        player.sendMessage(ChatColor.YELLOW + "Пожалуйста, зарегистрируйтесь с помощью /register");
-                    } else {
-                        player.sendMessage(ChatColor.YELLOW + "Добро пожаловать!");
-                    }
+                    player.sendMessage(ChatColor.YELLOW + "Пожалуйста, пройдите капчу!");
                 }
             }
         }.runTaskLater(this, 60);
@@ -346,17 +333,43 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                     return;
                 }
 
-                Location partLoc = block.getLocation().add(0.5, 1.5, 0.5);
-                player.spawnParticle(
-                        Particle.DUST,
-                        partLoc,
-                        10,
-                        0.3, 0.3, 0.3,
-                        1,
-                        new Particle.DustOptions(Color.RED, 1.0f)
-                );
+                World world = block.getWorld();
+                double minX = block.getX();
+                double minY = block.getY();
+                double minZ = block.getZ();
+                double maxX = minX + 1;
+                double maxY = minY + 1;
+                double maxZ = minZ + 1;
+
+                for (double ratio = 0; ratio <= 1; ratio += 0.1) {
+                    spawnParticleForPlayer(player, minX + ratio * (maxX - minX), minY, minZ);
+                    spawnParticleForPlayer(player, minX + ratio * (maxX - minX), minY, maxZ);
+                    spawnParticleForPlayer(player, minX + ratio * (maxX - minX), maxY, minZ);
+                    spawnParticleForPlayer(player, minX + ratio * (maxX - minX), maxY, maxZ);
+
+                    spawnParticleForPlayer(player, minX, minY + ratio * (maxY - minY), minZ);
+                    spawnParticleForPlayer(player, minX, minY + ratio * (maxY - minY), maxZ);
+                    spawnParticleForPlayer(player, maxX, minY + ratio * (maxY - minY), minZ);
+                    spawnParticleForPlayer(player, maxX, minY + ratio * (maxY - minY), maxZ);
+
+                    spawnParticleForPlayer(player, minX, minY, minZ + ratio * (maxZ - minZ));
+                    spawnParticleForPlayer(player, minX, maxY, minZ + ratio * (maxZ - minZ));
+                    spawnParticleForPlayer(player, maxX, minY, minZ + ratio * (maxZ - minZ));
+                    spawnParticleForPlayer(player, maxX, maxY, minZ + ratio * (maxZ - minZ));
+                }
             }
         }.runTaskTimer(this, 0, 10);
+    }
+
+    private void spawnParticleForPlayer(Player player, double x, double y, double z) {
+        player.spawnParticle(
+                Particle.DUST,
+                new Location(player.getWorld(), x, y, z),
+                1,
+                0, 0, 0,
+                1,
+                new Particle.DustOptions(Color.RED, 1.0f)
+        );
     }
 
     @EventHandler
@@ -439,8 +452,8 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             return true;
         }
 
-        if (args[0].length() < 5) {
-            player.sendMessage(ChatColor.RED + "Пароль должен быть не менее 5 символов!");
+        if (args[0].length() < 8) {
+            player.sendMessage(ChatColor.RED + "Пароль должен быть не менее 8 символов!");
             return true;
         }
 
@@ -591,6 +604,11 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         World targetWorld = null;
         Location targetLocation = null;
 
+        for (Player onlinePlayer : Bukkit.getOnlinePlayers()) {
+            onlinePlayer.showPlayer(this, player);
+            player.showPlayer(this, onlinePlayer);
+        }
+
         if (loc != null && loc.getWorld() != null) {
             targetWorld = Bukkit.getWorld(loc.getWorld().getName());
             if (targetWorld != null && !targetWorld.equals(limboWorld)) {
@@ -692,8 +710,12 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     public void onPlayerQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
-        lastLocations.remove(uuid);
-        inventories.remove(uuid);
+
+        if (!player.getWorld().equals(limboWorld)) {
+            lastLocations.remove(uuid);
+            inventories.remove(uuid);
+        }
+
         captchaBlocks.remove(uuid);
         captchaPassed.remove(uuid);
         playerState.remove(uuid);
