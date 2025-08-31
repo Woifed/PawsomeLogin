@@ -14,10 +14,8 @@ import org.bukkit.event.player.*;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitRunnable;
-import org.bukkit.util.Vector;
 
 import java.io.BufferedReader;
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.NetworkInterface;
@@ -34,7 +32,6 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
 
-// Добавленные импорты для Log4J
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.config.Configuration;
@@ -50,12 +47,13 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     private final Map<UUID, String> playerState = new ConcurrentHashMap<>();
     private Map<UUID, PlayerData> playersDataCache = new ConcurrentHashMap<>();
     private final Map<UUID, Integer> failedLoginAttempts = new ConcurrentHashMap<>();
-    private final Map<UUID, Integer> captchaFailedAttempts = new ConcurrentHashMap<>();
     private final Argon2 argon2 = Argon2Factory.create(Argon2Types.ARGON2id);
     private DatabaseManager databaseManager;
     private final Pattern passwordPattern = Pattern.compile("^(?=.*[A-Za-z])(?=.*\\d).{5,}$");
+    private final Map<UUID, Long> sessionExpiry = new ConcurrentHashMap<>();
+    private final Map<UUID, String> sessionIPs = new ConcurrentHashMap<>();
+    private int cleanupTaskId = -1;
 
-    // Добавлено поле для фильтра Log4J
     private Log4JFilter log4JFilter;
 
     private static class DatabaseManager {
@@ -185,13 +183,19 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         Objects.requireNonNull(getCommand("login")).setExecutor(this);
         Objects.requireNonNull(getCommand("resetpassword")).setExecutor(this);
         Objects.requireNonNull(getCommand("changepassword")).setExecutor(this);
+
+        cleanupTaskId = Bukkit.getScheduler().scheduleSyncRepeatingTask(
+                this,
+                this::cleanupExpiredSessions,
+                6000, // начальная задержка (5 минут)
+                6000  // интервал (5 минут)
+        );
     }
 
     @Override
     public void onDisable() {
         Bukkit.getScheduler().cancelTasks(this);
 
-        // Удаление Log4J фильтра
         if (log4JFilter != null) {
             try {
                 LoggerContext ctx = (LoggerContext) LogManager.getContext(false);
@@ -209,6 +213,10 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             } catch (SQLException e) {
                 getLogger().severe("Failed to close database: " + e.getMessage());
             }
+        }
+
+        if (cleanupTaskId != -1) {
+            Bukkit.getScheduler().cancelTask(cleanupTaskId);
         }
     }
 
@@ -250,6 +258,20 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
+
+        if (sessionExpiry.containsKey(uuid) && sessionExpiry.get(uuid) > System.currentTimeMillis()) {
+            String currentIP = player.getAddress().getAddress().getHostAddress();
+            String sessionIP = sessionIPs.get(uuid);
+
+            if (currentIP.equals(sessionIP)) {
+                restorePlayer(player);
+                player.sendMessage(ChatColor.GREEN + "Вы недавно играли!");
+                return;
+            } else {
+                sessionExpiry.remove(uuid);
+                sessionIPs.remove(uuid);
+            }
+        }
 
         if (playersDataCache.containsKey(uuid)) {
             playerState.put(uuid, "REGISTERED");
@@ -296,13 +318,12 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                     player.sendMessage(ChatColor.YELLOW + "Пожалуйста, пройдите капчу!");
                 }
             }
-        }.runTaskLater(this, 60);
+        }.runTaskLater(this, 40);
     }
 
     private void createCaptcha(Player player) {
         Location loc = player.getLocation();
         List<Block> blocks = new ArrayList<>();
-        captchaFailedAttempts.put(player.getUniqueId(), 0);
 
         blocks.add(loc.clone().add(3, 1, 0).getBlock());
         blocks.add(loc.clone().add(-3, 1, 0).getBlock());
@@ -394,19 +415,10 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                 } else {
                     player.sendMessage(ChatColor.GREEN + "Капча пройдена! Используйте /register для регистрации");
                 }
-                captchaFailedAttempts.remove(uuid);
             } else {
-                int fails = captchaFailedAttempts.getOrDefault(uuid, 0) + 1;
-                captchaFailedAttempts.put(uuid, fails);
-
-                if (fails >= 3) {
-                    player.kickPlayer(ChatColor.RED + "Слишком много неудачных попыток прохождения капчи!");
-                    captchaFailedAttempts.remove(uuid);
-                    captchaBlocks.remove(uuid);
-                    captchaPassed.remove(uuid);
-                } else {
-                    player.sendMessage(ChatColor.RED + "Неправильный блок! Попыток: " + fails + "/3");
-                }
+                player.kickPlayer(ChatColor.RED + "Слишком много неудачных попыток прохождения капчи!");
+                captchaBlocks.remove(uuid);
+                captchaPassed.remove(uuid);
             }
         }
     }
@@ -604,11 +616,6 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         World targetWorld = null;
         Location targetLocation = null;
 
-        for (Player onlinePlayer : Bukkit.getOnlinePlayers()) {
-            onlinePlayer.showPlayer(this, player);
-            player.showPlayer(this, onlinePlayer);
-        }
-
         if (loc != null && loc.getWorld() != null) {
             targetWorld = Bukkit.getWorld(loc.getWorld().getName());
             if (targetWorld != null && !targetWorld.equals(limboWorld)) {
@@ -716,11 +723,16 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             inventories.remove(uuid);
         }
 
+        if ("AUTHENTICATED".equals(playerState.get(uuid))) {
+            sessionExpiry.put(uuid, System.currentTimeMillis() + 10 * 60 * 1000);
+            String ip = player.getAddress().getAddress().getHostAddress();
+            sessionIPs.put(uuid, ip);
+        }
+
         captchaBlocks.remove(uuid);
         captchaPassed.remove(uuid);
         playerState.remove(uuid);
         failedLoginAttempts.remove(uuid);
-        captchaFailedAttempts.remove(uuid);
     }
 
     private static class PlayerData {
@@ -855,6 +867,20 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
         } catch (IOException e) {
             return "fb-" + System.currentTimeMillis();
+        }
+    }
+
+    private void cleanupExpiredSessions() {
+        long currentTime = System.currentTimeMillis();
+        Iterator<Map.Entry<UUID, Long>> iterator = sessionExpiry.entrySet().iterator();
+
+        while (iterator.hasNext()) {
+            Map.Entry<UUID, Long> entry = iterator.next();
+            if (entry.getValue() < currentTime) {
+                UUID uuid = entry.getKey();
+                iterator.remove();
+                sessionIPs.remove(uuid);
+            }
         }
     }
 }

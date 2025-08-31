@@ -11,6 +11,7 @@ commands:
     aliases: [l]
   changepassword:
     description: Change password
+    aliases: [changepas]
   resetpassword:
     description: Reset player's password
     permission: auth.resetpassword
