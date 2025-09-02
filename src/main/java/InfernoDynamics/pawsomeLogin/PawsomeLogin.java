@@ -218,6 +218,11 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         if (cleanupTaskId != -1) {
             Bukkit.getScheduler().cancelTask(cleanupTaskId);
         }
+
+        lastLocations.clear();
+        sessionExpiry.clear();
+        sessionIPs.clear();
+        sessionExpiry.clear();
     }
 
     private void setupLimboWorld() {
@@ -259,20 +264,6 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
 
-        if (sessionExpiry.containsKey(uuid) && sessionExpiry.get(uuid) > System.currentTimeMillis()) {
-            String currentIP = player.getAddress().getAddress().getHostAddress();
-            String sessionIP = sessionIPs.get(uuid);
-
-            if (currentIP.equals(sessionIP)) {
-                restorePlayer(player);
-                player.sendMessage(ChatColor.GREEN + "Вы недавно играли!");
-                return;
-            } else {
-                sessionExpiry.remove(uuid);
-                sessionIPs.remove(uuid);
-            }
-        }
-
         if (playersDataCache.containsKey(uuid)) {
             playerState.put(uuid, "REGISTERED");
         } else {
@@ -287,8 +278,33 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             savePlayerState(player);
         }
 
-        teleportToLimbo(player);
-        createCaptcha(player);
+        if (sessionExpiry.containsKey(uuid) && sessionExpiry.get(uuid) > System.currentTimeMillis()) {
+            String currentIP = player.getAddress().getAddress().getHostAddress();
+            String sessionIP = sessionIPs.get(uuid);
+
+            if (currentIP.equals(sessionIP)) {
+                playerState.put(uuid, "AUTHENTICATED");
+                teleportToSavedLocation(player);
+                new BukkitRunnable() {
+                    @Override
+                    public void run() {
+                        if (player.isOnline()) {
+                            player.sendMessage(ChatColor.GREEN + "Вы недавно играли!");
+                        }
+                    }
+                }.runTaskLater(this, 40);
+                return;
+            } else {
+                sessionExpiry.remove(uuid);
+                sessionIPs.remove(uuid);
+                teleportToLimbo(player);
+                createCaptcha(player);
+            }
+        }
+        if (!"AUTHENTICATED".equals(playerState.get(uuid))) {
+            teleportToLimbo(player);
+            createCaptcha(player);
+        }
     }
 
     private void savePlayerState(Player player) {
@@ -612,6 +628,29 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
     private void restorePlayer(Player player) {
         UUID uuid = player.getUniqueId();
+
+        ItemStack[] inv = inventories.get(uuid);
+        if (inv != null) {
+            player.getInventory().setContents(inv);
+        }
+
+        for (Player onlinePlayer : Bukkit.getOnlinePlayers()) {
+            if (onlinePlayer == player) continue;
+            onlinePlayer.showPlayer(this, player);
+            player.showPlayer(this, onlinePlayer);
+        }
+
+        teleportToSavedLocation(player);
+        playerState.put(uuid, "AUTHENTICATED");
+
+        lastLocations.remove(uuid);
+        inventories.remove(uuid);
+        captchaBlocks.remove(uuid);
+        captchaPassed.remove(uuid);
+    }
+
+    private void teleportToSavedLocation(Player player) {
+        UUID uuid = player.getUniqueId();
         Location loc = lastLocations.get(uuid);
         World targetWorld = null;
         Location targetLocation = null;
@@ -638,24 +677,6 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         } else {
             getLogger().warning("Не удалось найти мир для телепортации!");
         }
-
-        ItemStack[] inv = inventories.get(uuid);
-        if (inv != null) {
-            player.getInventory().setContents(inv);
-        }
-
-        for (Player onlinePlayer : Bukkit.getOnlinePlayers()) {
-            if (onlinePlayer == player) continue;
-            onlinePlayer.showPlayer(this, player);
-            player.showPlayer(this, onlinePlayer);
-        }
-
-        playerState.put(uuid, "AUTHENTICATED");
-
-        lastLocations.remove(uuid);
-        inventories.remove(uuid);
-        captchaBlocks.remove(uuid);
-        captchaPassed.remove(uuid);
     }
 
     private void resetPassword(String username) {
