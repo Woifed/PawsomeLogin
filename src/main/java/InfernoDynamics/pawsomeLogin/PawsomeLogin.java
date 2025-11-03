@@ -292,7 +292,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                             player.sendMessage(ChatColor.GREEN + "Вы недавно играли!");
                         }
                     }
-                }.runTaskLater(this, 40);
+                }.runTaskLater(this, 20);
                 return;
             } else {
                 sessionExpiry.remove(uuid);
@@ -339,6 +339,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
     private void createCaptcha(Player player) {
         Location loc = player.getLocation();
+        if (!player.getWorld().equals(limboWorld)) { return; }
         List<Block> blocks = new ArrayList<>();
 
         blocks.add(loc.clone().add(3, 1, 0).getBlock());
