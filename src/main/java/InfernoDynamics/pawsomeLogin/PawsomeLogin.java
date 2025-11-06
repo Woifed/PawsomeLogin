@@ -56,6 +56,9 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
     private Log4JFilter log4JFilter;
 
+    // Добавляем флаг для отслеживания создания капчи
+    private final Map<UUID, Boolean> captchaCreationInProgress = new ConcurrentHashMap<>();
+
     private static class DatabaseManager {
         private Connection connection;
 
@@ -187,8 +190,8 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         cleanupTaskId = Bukkit.getScheduler().scheduleSyncRepeatingTask(
                 this,
                 this::cleanupExpiredSessions,
-                6000, // начальная задержка (5 минут)
-                6000  // интервал (5 минут)
+                6000,
+                6000
         );
     }
 
@@ -223,6 +226,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         sessionExpiry.clear();
         sessionIPs.clear();
         sessionExpiry.clear();
+        captchaCreationInProgress.clear();
     }
 
     private void setupLimboWorld() {
@@ -243,6 +247,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     @EventHandler
     public void onPlayerMove(PlayerMoveEvent event) {
         Player player = event.getPlayer();
+        checkAndTeleportFromLimbo(player);
         UUID uuid = player.getUniqueId();
 
         if (player.getWorld().equals(limboWorld) &&
@@ -259,10 +264,33 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         }
     }
 
+    private void checkAndTeleportFromLimbo(Player player) {
+        UUID uuid = player.getUniqueId();
+
+        if ("AUTHENTICATED".equals(playerState.get(uuid)) &&
+                player.getWorld().equals(limboWorld)) {
+
+            new BukkitRunnable() {
+                @Override
+                public void run() {
+                    if (player.isOnline()) {
+                        teleportToSavedLocation(player);
+                        player.sendMessage(ChatColor.YELLOW +
+                                "Вы были возвращены из лимбо, так как уже авторизованы.");
+                    }
+                }
+            }.runTaskLater(this, 5L);
+        }
+    }
+
     @EventHandler
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
+
+        captchaBlocks.remove(uuid);
+        captchaPassed.remove(uuid);
+        captchaCreationInProgress.remove(uuid);
 
         if (playersDataCache.containsKey(uuid)) {
             playerState.put(uuid, "REGISTERED");
@@ -298,12 +326,25 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                 sessionExpiry.remove(uuid);
                 sessionIPs.remove(uuid);
                 teleportToLimbo(player);
-                createCaptcha(player);
+                new BukkitRunnable() {
+                    @Override
+                    public void run() {
+                        if (player.isOnline()) {
+                            createCaptcha(player);
+                        }
+                    }
+                }.runTaskLater(this, 5);
             }
-        }
-        if (!"AUTHENTICATED".equals(playerState.get(uuid))) {
+        } else {
             teleportToLimbo(player);
-            createCaptcha(player);
+            new BukkitRunnable() {
+                @Override
+                public void run() {
+                    if (player.isOnline()) {
+                        createCaptcha(player);
+                    }
+                }
+            }.runTaskLater(this, 5);
         }
     }
 
@@ -338,8 +379,25 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     }
 
     private void createCaptcha(Player player) {
+        UUID uuid = player.getUniqueId();
+
+        if (captchaCreationInProgress.getOrDefault(uuid, false)) {
+            return;
+        }
+
+        captchaCreationInProgress.put(uuid, true);
+
         Location loc = player.getLocation();
-        if (!player.getWorld().equals(limboWorld)) { return; }
+        if (!player.getWorld().equals(limboWorld)) {
+            captchaCreationInProgress.put(uuid, false);
+            return;
+        }
+
+        Block oldCaptchaBlock = captchaBlocks.get(uuid);
+        if (oldCaptchaBlock != null && oldCaptchaBlock.getType() == Material.GOLD_BLOCK) {
+            oldCaptchaBlock.setType(Material.AIR);
+        }
+
         List<Block> blocks = new ArrayList<>();
 
         blocks.add(loc.clone().add(3, 1, 0).getBlock());
@@ -356,10 +414,17 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         }
 
         Block captchaBlock = blocks.get(ThreadLocalRandom.current().nextInt(blocks.size()));
-        captchaBlocks.put(player.getUniqueId(), captchaBlock);
-        captchaPassed.put(player.getUniqueId(), false);
+        captchaBlocks.put(uuid, captchaBlock);
+        captchaPassed.put(uuid, false);
 
         showParticles(player, captchaBlock);
+
+        new BukkitRunnable() {
+            @Override
+            public void run() {
+                captchaCreationInProgress.put(uuid, false);
+            }
+        }.runTaskLater(this, 10);
     }
 
     private void showParticles(Player player, Block block) {
@@ -648,6 +713,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         inventories.remove(uuid);
         captchaBlocks.remove(uuid);
         captchaPassed.remove(uuid);
+        captchaCreationInProgress.remove(uuid);
     }
 
     private void teleportToSavedLocation(Player player) {
@@ -755,6 +821,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         captchaPassed.remove(uuid);
         playerState.remove(uuid);
         failedLoginAttempts.remove(uuid);
+        captchaCreationInProgress.remove(uuid);
     }
 
     private static class PlayerData {
