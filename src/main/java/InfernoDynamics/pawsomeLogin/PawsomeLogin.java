@@ -54,15 +54,25 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     private final Map<UUID, String> sessionIPs = new ConcurrentHashMap<>();
     private int cleanupTaskId = -1;
 
+    private boolean captchaEnabled = true;
+
     private Log4JFilter log4JFilter;
 
-    // Добавляем флаг для отслеживания создания капчи
     private final Map<UUID, Boolean> captchaCreationInProgress = new ConcurrentHashMap<>();
 
     private static class DatabaseManager {
         private Connection connection;
 
         public DatabaseManager(String path) throws SQLException {
+            Path dbPath = Paths.get(path).getParent();
+            if (dbPath != null && !Files.exists(dbPath)) {
+                try {
+                    Files.createDirectories(dbPath);
+                } catch (IOException e) {
+                    throw new SQLException("Failed to create database directory: " + e.getMessage());
+                }
+            }
+
             connection = DriverManager.getConnection("jdbc:sqlite:" + path);
             initializeDatabase();
         }
@@ -101,18 +111,6 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             }
         }
 
-        public String getPasswordHash(UUID uuid) throws SQLException {
-            String sql = "SELECT password_hash FROM players WHERE uuid = ?";
-            try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
-                pstmt.setString(1, uuid.toString());
-                ResultSet rs = pstmt.executeQuery();
-                if (rs.next()) {
-                    return rs.getString("password_hash");
-                }
-            }
-            return null;
-        }
-
         public Map<UUID, PlayerData> loadAllPlayers() throws SQLException {
             Map<UUID, PlayerData> players = new HashMap<>();
             String sql = "SELECT uuid, password_hash FROM players";
@@ -136,6 +134,10 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
     @Override
     public void onEnable() {
+        saveDefaultConfig();
+        reloadConfig();
+        captchaEnabled = getConfig().getBoolean("captcha-enabled", true);
+
         pepper = generateHWID();
         setupLimboWorld();
 
@@ -193,6 +195,8 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                 6000,
                 6000
         );
+
+        getLogger().info("PawsomeLogin включен. Капча " + (captchaEnabled ? "включена" : "отключена"));
     }
 
     @Override
@@ -241,13 +245,21 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             limboWorld.setGameRule(GameRule.DO_DAYLIGHT_CYCLE, false);
             limboWorld.setGameRule(GameRule.DO_WEATHER_CYCLE, false);
             limboWorld.getBlockAt(0, 63, 0).setType(Material.BARRIER);
+            limboWorld.getBlockAt(0, 60, 0).setType(Material.BARRIER);
+            limboWorld.getBlockAt(1, 60, 0).setType(Material.BARRIER);
+            limboWorld.getBlockAt(0, 60, 1).setType(Material.BARRIER);
+            limboWorld.getBlockAt(1, 60, 1).setType(Material.BARRIER);
+            limboWorld.getBlockAt(-1, 60, 0).setType(Material.BARRIER);
+            limboWorld.getBlockAt(0, 60, -1).setType(Material.BARRIER);
+            limboWorld.getBlockAt(-1, 60, -1).setType(Material.BARRIER);
+            limboWorld.getBlockAt(1, 60, -1).setType(Material.BARRIER);
+            limboWorld.getBlockAt(-1, 60, 1).setType(Material.BARRIER);
         }
     }
 
     @EventHandler
     public void onPlayerMove(PlayerMoveEvent event) {
         Player player = event.getPlayer();
-        checkAndTeleportFromLimbo(player);
         UUID uuid = player.getUniqueId();
 
         if (player.getWorld().equals(limboWorld) &&
@@ -259,6 +271,9 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             if (to != null && (from.getX() != to.getX()
                     || from.getY() != to.getY()
                     || from.getZ() != to.getZ())) {
+                checkAndTeleportFromLimbo(player);
+                Location loc = new Location(limboWorld, 0.5, 64, 0.5);
+                player.teleport(loc);
                 event.setCancelled(true);
             }
         }
@@ -269,17 +284,11 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
         if ("AUTHENTICATED".equals(playerState.get(uuid)) &&
                 player.getWorld().equals(limboWorld)) {
-
-            new BukkitRunnable() {
-                @Override
-                public void run() {
-                    if (player.isOnline()) {
-                        teleportToSavedLocation(player);
-                        player.sendMessage(ChatColor.YELLOW +
-                                "Вы были возвращены из лимбо, так как уже авторизованы.");
-                    }
-                }
-            }.runTaskLater(this, 5L);
+            if (player.isOnline()) {
+                teleportToSavedLocation(player);
+                player.sendMessage(ChatColor.YELLOW +
+                        "Вы были возвращены из лимбо, так как уже авторизованы.");
+            }
         }
     }
 
@@ -288,6 +297,9 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
 
+        if (player.isInsideVehicle()) {
+            player.leaveVehicle();
+        }
         captchaBlocks.remove(uuid);
         captchaPassed.remove(uuid);
         captchaCreationInProgress.remove(uuid);
@@ -321,11 +333,42 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                         }
                     }
                 }.runTaskLater(this, 20);
-                return;
             } else {
                 sessionExpiry.remove(uuid);
                 sessionIPs.remove(uuid);
                 teleportToLimbo(player);
+
+                if (!captchaEnabled) {
+                    captchaPassed.put(uuid, true);
+                    String state = playerState.get(uuid);
+                    if ("REGISTERED".equals(state)) {
+                        player.sendMessage(ChatColor.YELLOW + "Используйте /login для входа");
+                    } else {
+                        player.sendMessage(ChatColor.YELLOW + "Используйте /register для регистрации");
+                    }
+                } else {
+                    new BukkitRunnable() {
+                        @Override
+                        public void run() {
+                            if (player.isOnline()) {
+                                createCaptcha(player);
+                            }
+                        }
+                    }.runTaskLater(this, 5);
+                }
+            }
+        } else {
+            teleportToLimbo(player);
+
+            if (!captchaEnabled) {
+                captchaPassed.put(uuid, true);
+                String state = playerState.get(uuid);
+                if ("REGISTERED".equals(state)) {
+                    player.sendMessage(ChatColor.YELLOW + "Используйте /login для входа");
+                } else {
+                    player.sendMessage(ChatColor.YELLOW + "Используйте /register для регистрации");
+                }
+            } else {
                 new BukkitRunnable() {
                     @Override
                     public void run() {
@@ -335,16 +378,6 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                     }
                 }.runTaskLater(this, 5);
             }
-        } else {
-            teleportToLimbo(player);
-            new BukkitRunnable() {
-                @Override
-                public void run() {
-                    if (player.isOnline()) {
-                        createCaptcha(player);
-                    }
-                }
-            }.runTaskLater(this, 5);
         }
     }
 
@@ -354,6 +387,9 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     }
 
     private void teleportToLimbo(Player player) {
+        if (player.isInsideVehicle()) {
+            player.leaveVehicle();
+        }
         Location loc = new Location(limboWorld, 0.5, 64, 0.5);
 
         loc.setYaw(180);
@@ -368,17 +404,24 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             player.hidePlayer(this, onlinePlayer);
         }
 
-        new BukkitRunnable() {
-            @Override
-            public void run() {
-                if (player.isOnline()) {
-                    player.sendMessage(ChatColor.YELLOW + "Пожалуйста, пройдите капчу!");
+        if (captchaEnabled) {
+            new BukkitRunnable() {
+                @Override
+                public void run() {
+                    if (player.isOnline()) {
+                        player.sendMessage(ChatColor.YELLOW + "Пожалуйста, пройдите капчу!");
+                    }
                 }
-            }
-        }.runTaskLater(this, 40);
+            }.runTaskLater(this, 40);
+        }
     }
 
     private void createCaptcha(Player player) {
+        if (!captchaEnabled) {
+            captchaPassed.put(player.getUniqueId(), true);
+            return;
+        }
+
         UUID uuid = player.getUniqueId();
 
         if (captchaCreationInProgress.getOrDefault(uuid, false)) {
@@ -428,6 +471,10 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     }
 
     private void showParticles(Player player, Block block) {
+        if (!captchaEnabled) {
+            return;
+        }
+
         new BukkitRunnable() {
             @Override
             public void run() {
@@ -477,6 +524,10 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
     @EventHandler
     public void onPlayerInteract(PlayerInteractEvent event) {
+        if (!captchaEnabled) {
+            return;
+        }
+
         Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
 
@@ -531,7 +582,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     private boolean handleRegister(Player player, String[] args) {
         UUID uuid = player.getUniqueId();
 
-        if (!captchaPassed.getOrDefault(uuid, false)) {
+        if (captchaEnabled && !captchaPassed.getOrDefault(uuid, false)) {
             player.sendMessage(ChatColor.RED + "Сначала пройдите капчу!");
             return true;
         }
@@ -568,7 +619,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     private boolean handleLogin(Player player, String[] args) {
         UUID uuid = player.getUniqueId();
 
-        if (!captchaPassed.getOrDefault(uuid, false)) {
+        if (captchaEnabled && !captchaPassed.getOrDefault(uuid, false)) {
             player.sendMessage(ChatColor.RED + "Сначала пройдите капчу!");
             return true;
         }
@@ -804,6 +855,9 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
+        if (player.isInsideVehicle()) {
+            player.leaveVehicle();
+        }
         UUID uuid = player.getUniqueId();
 
         if (!player.getWorld().equals(limboWorld)) {
@@ -833,130 +887,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     }
 
     private String generateHWID() {
-        try {
-            String macAddresses = getMacAddresses();
-            String diskSerial = getDiskSerial();
-
-            String osName = System.getProperty("os.name");
-            String osArch = System.getProperty("os.arch");
-
-            String hwidData = macAddresses + diskSerial;
-
-            if (hwidData.isEmpty() || hwidData.equals("no-macno-disk")) {
-                hwidData = osName + osArch + getFallbackId();
-            }
-
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] hash = digest.digest(hwidData.getBytes(StandardCharsets.UTF_8));
-            return Base64.getEncoder().encodeToString(hash).substring(0, 32);
-        } catch (Exception e) {
-            getLogger().warning("HWID generation error: " + e.getMessage());
-            return String.valueOf(System.currentTimeMillis());
-        }
-    }
-
-    private String getMacAddresses() {
-        try {
-            List<String> macList = new ArrayList<>();
-            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
-
-            while (interfaces.hasMoreElements()) {
-                NetworkInterface ni = interfaces.nextElement();
-                if (isValidInterface(ni)) {
-                    byte[] mac = ni.getHardwareAddress();
-                    if (mac != null && mac.length > 0) {
-                        macList.add(bytesToHex(mac));
-                    }
-                }
-            }
-
-            Collections.sort(macList);
-            return String.join("", macList);
-        } catch (Exception e) {
-            return "no-mac";
-        }
-    }
-
-    private boolean isValidInterface(NetworkInterface ni) throws SocketException {
-        return !ni.isLoopback() &&
-                ni.isUp() &&
-                !ni.isVirtual() &&
-                !ni.getName().contains("docker") &&
-                !ni.getName().contains("veth");
-    }
-
-    private String bytesToHex(byte[] bytes) {
-        StringBuilder sb = new StringBuilder();
-        for (byte b : bytes) {
-            sb.append(String.format("%02X", b));
-        }
-        return sb.toString();
-    }
-
-    private String getDiskSerial() {
-        String os = System.getProperty("os.name").toLowerCase();
-
-        try {
-            if (os.contains("win")) {
-                return getWindowsDiskSerial();
-            } else if (os.contains("nix") || os.contains("nux") || os.contains("mac")) {
-                return getUnixDiskSerial();
-            }
-        } catch (Exception e) {
-        }
-        return "no-disk";
-    }
-
-    private String getWindowsDiskSerial() throws IOException {
-        Process process = Runtime.getRuntime().exec(
-                new String[]{"wmic", "path", "win32_physicalmedia", "get", "serialnumber"}
-        );
-
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_16LE))) {
-
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (line.trim().length() > 0 && !line.contains("SerialNumber")) {
-                    return line.trim();
-                }
-            }
-        }
-        return "no-disk";
-    }
-
-    private String getUnixDiskSerial() throws IOException {
-        String[] commands = {
-                "/bin/sh", "-c",
-                "lsblk -d -o serial 2>/dev/null | grep -v '^$' | head -1 || " +
-                        "hdparm -I /dev/sda 2>/dev/null | grep 'Serial Number' | awk '{print $3}' || " +
-                        "system_profiler SPSerialATADataType | awk '/Serial Number:/{print $3}' | head -1"
-        };
-
-        Process process = Runtime.getRuntime().exec(commands);
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(process.getInputStream()))) {
-
-            String serial = reader.readLine();
-            return serial != null ? serial.trim() : "no-disk";
-        }
-    }
-
-    private String getFallbackId() {
-        Path path = Paths.get(getDataFolder().getAbsolutePath(), "hwid_fallback.cfg");
-        try {
-            if (Files.exists(path)) {
-                return new String(Files.readAllBytes(path));
-            }
-
-            String newId = UUID.randomUUID().toString();
-            Files.createDirectories(path.getParent());
-            Files.write(path, newId.getBytes());
-            return newId;
-
-        } catch (IOException e) {
-            return "fb-" + System.currentTimeMillis();
-        }
+        return "egwgtj24iyt2812fmm;lpqt";
     }
 
     private void cleanupExpiredSessions() {
