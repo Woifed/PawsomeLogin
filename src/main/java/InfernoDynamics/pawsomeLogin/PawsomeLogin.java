@@ -262,19 +262,33 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
 
-        if (player.getWorld().equals(limboWorld) &&
-                !captchaPassed.getOrDefault(uuid, false)) {
+        if (player.getWorld().equals(limboWorld)) {
+            String state = playerState.get(uuid);
 
-            Location from = event.getFrom();
-            Location to = event.getTo();
-
-            if (to != null && (from.getX() != to.getX()
-                    || from.getY() != to.getY()
-                    || from.getZ() != to.getZ())) {
-                checkAndTeleportFromLimbo(player);
-                Location loc = new Location(limboWorld, 0.5, 64, 0.5);
-                player.teleport(loc);
+            // Если игрок уже авторизован и в лимбо - телепортируем его обратно
+            if ("AUTHENTICATED".equals(state)) {
+                teleportToSavedLocation(player);
+                player.sendMessage(ChatColor.YELLOW + "Вы были возвращены из лимбо, так как уже авторизованы.");
                 event.setCancelled(true);
+                return;
+            }
+
+            // Если игрок не прошел капчу (когда она включена) ИЛИ не авторизован
+            boolean shouldRestrictMovement = (captchaEnabled && !captchaPassed.getOrDefault(uuid, false))
+                    || !"AUTHENTICATED".equals(state);
+
+            if (shouldRestrictMovement) {
+                Location from = event.getFrom();
+                Location to = event.getTo();
+
+                if (to != null && (from.getX() != to.getX()
+                        || from.getY() != to.getY()
+                        || from.getZ() != to.getZ())) {
+                    // Телепортируем обратно в центр лимбо
+                    Location loc = new Location(limboWorld, 0.5, 64, 0.5);
+                    player.teleport(loc);
+                    event.setCancelled(true);
+                }
             }
         }
     }
@@ -558,22 +572,28 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
-        if (!(sender instanceof Player)) {
-            sender.sendMessage(ChatColor.RED + "Только для игроков!");
-            return true;
-        }
-
-        Player player = (Player) sender;
         String cmdName = cmd.getName().toLowerCase();
 
         if (cmdName.equals("register") || cmdName.equals("reg")) {
-            return handleRegister(player, args);
+            if (!(sender instanceof Player)) {
+                sender.sendMessage(ChatColor.RED + "Эта команда доступна только игрокам!");
+                return true;
+            }
+            return handleRegister((Player) sender, args);
         } else if (cmdName.equals("login") || cmdName.equals("l")) {
-            return handleLogin(player, args);
-        } else if (cmdName.equals("resetpassword")) {
-            return handleResetPassword(player, args);
+            if (!(sender instanceof Player)) {
+                sender.sendMessage(ChatColor.RED + "Эта команда доступна только игрокам!");
+                return true;
+            }
+            return handleLogin((Player) sender, args);
         } else if (cmdName.equals("changepassword")) {
-            return handleChangePassword(player, args);
+            if (!(sender instanceof Player)) {
+                sender.sendMessage(ChatColor.RED + "Эта команда доступна только игрокам!");
+                return true;
+            }
+            return handleChangePassword((Player) sender, args);
+        } else if (cmdName.equals("resetpassword") || cmdName.equals("unregister")) {
+            return handleResetPassword(sender, args);
         } else {
             return false;
         }
@@ -654,20 +674,47 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         return true;
     }
 
-    private boolean handleResetPassword(Player player, String[] args) {
-        if (!player.hasPermission("auth.resetpassword")) {
-            player.sendMessage(ChatColor.RED + "Нет прав!");
-            return true;
+    private boolean handleResetPassword(CommandSender sender, String[] args) {
+        if (sender instanceof Player) {
+            Player player = (Player) sender;
+            if (!player.hasPermission("pawsomelogin.resetpassword")) {
+                player.sendMessage(ChatColor.RED + "У вас нет прав на использование этой команды!");
+                return true;
+            }
         }
 
         if (args.length < 1) {
-            player.sendMessage(ChatColor.RED + "Использование: /resetpassword <игрок>");
+            sender.sendMessage(ChatColor.RED + "Использование: /resetpassword <никнейм>");
             return true;
         }
 
-        resetPassword(args[0]);
-        player.sendMessage(ChatColor.GREEN + "Пароль для " + args[0] + " сброшен!");
+        String username = args[0];
+        boolean result = resetPassword(username);
+
+        if (result) {
+            sender.sendMessage(ChatColor.GREEN + "Пароль для игрока " + username + " был успешно сброшен!");
+        } else {
+            sender.sendMessage(ChatColor.RED + "Не удалось сбросить пароль. Игрок " + username + " не найден или не зарегистрирован.");
+        }
         return true;
+    }
+
+    private boolean resetPassword(String username) {
+        OfflinePlayer offlinePlayer = Bukkit.getOfflinePlayer(username);
+        UUID uuid = offlinePlayer.getUniqueId();
+
+        if (playersDataCache.containsKey(uuid)) {
+            try {
+                databaseManager.deletePlayer(uuid);
+                playersDataCache.remove(uuid);
+                getLogger().info("Пароль для игрока " + username + " (" + uuid + ") был сброшен.");
+                return true;
+            } catch (SQLException e) {
+                getLogger().severe("Ошибка при сбросе пароля для " + uuid + ": " + e.getMessage());
+                return false;
+            }
+        }
+        return false;
     }
 
     private boolean handleChangePassword(Player player, String[] args) {
@@ -794,19 +841,6 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             player.teleport(targetLocation);
         } else {
             getLogger().warning("Не удалось найти мир для телепортации!");
-        }
-    }
-
-    private void resetPassword(String username) {
-        OfflinePlayer offlinePlayer = Bukkit.getOfflinePlayer(username);
-        UUID uuid = offlinePlayer.getUniqueId();
-        if (playersDataCache.containsKey(uuid)) {
-            try {
-                databaseManager.deletePlayer(uuid);
-                playersDataCache.remove(uuid);
-            } catch (SQLException e) {
-                getLogger().severe("Password reset failed for " + uuid + ": " + e.getMessage());
-            }
         }
     }
 
