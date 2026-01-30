@@ -15,16 +15,10 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitRunnable;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.net.NetworkInterface;
-import java.net.SocketException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.security.MessageDigest;
 import java.sql.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -55,6 +49,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     private int cleanupTaskId = -1;
 
     private boolean captchaEnabled = true;
+    private boolean hideInventoryEnabled = true;
 
     private Log4JFilter log4JFilter;
 
@@ -137,6 +132,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         saveDefaultConfig();
         reloadConfig();
         captchaEnabled = getConfig().getBoolean("captcha-enabled", true);
+        hideInventoryEnabled = getConfig().getBoolean("hide-inventory", true);
 
         pepper = generateHWID();
         setupLimboWorld();
@@ -195,8 +191,6 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                 6000,
                 6000
         );
-
-        getLogger().info("PawsomeLogin включен. Капча " + (captchaEnabled ? "включена" : "отключена"));
     }
 
     @Override
@@ -231,6 +225,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         sessionIPs.clear();
         sessionExpiry.clear();
         captchaCreationInProgress.clear();
+        inventories.clear();
     }
 
     private void setupLimboWorld() {
@@ -265,7 +260,6 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         if (player.getWorld().equals(limboWorld)) {
             String state = playerState.get(uuid);
 
-            // Если игрок уже авторизован и в лимбо - телепортируем его обратно
             if ("AUTHENTICATED".equals(state)) {
                 teleportToSavedLocation(player);
                 player.sendMessage(ChatColor.YELLOW + "Вы были возвращены из лимбо, так как уже авторизованы.");
@@ -273,7 +267,6 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                 return;
             }
 
-            // Если игрок не прошел капчу (когда она включена) ИЛИ не авторизован
             boolean shouldRestrictMovement = (captchaEnabled && !captchaPassed.getOrDefault(uuid, false))
                     || !"AUTHENTICATED".equals(state);
 
@@ -284,7 +277,6 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                 if (to != null && (from.getX() != to.getX()
                         || from.getY() != to.getY()
                         || from.getZ() != to.getZ())) {
-                    // Телепортируем обратно в центр лимбо
                     Location loc = new Location(limboWorld, 0.5, 64, 0.5);
                     player.teleport(loc);
                     event.setCancelled(true);
@@ -397,7 +389,10 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
     private void savePlayerState(Player player) {
         lastLocations.put(player.getUniqueId(), player.getLocation());
-        inventories.put(player.getUniqueId(), player.getInventory().getContents());
+
+        if (hideInventoryEnabled) {
+            inventories.put(player.getUniqueId(), player.getInventory().getContents());
+        }
     }
 
     private void teleportToLimbo(Player player) {
@@ -410,7 +405,10 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         loc.setPitch(0);
 
         player.teleport(loc);
-        player.getInventory().clear();
+
+        if (hideInventoryEnabled) {
+            player.getInventory().clear();
+        }
 
         for (Player onlinePlayer : Bukkit.getOnlinePlayers()) {
             if (onlinePlayer == player) continue;
@@ -567,6 +565,17 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                 captchaBlocks.remove(uuid);
                 captchaPassed.remove(uuid);
             }
+        }
+    }
+
+    @EventHandler
+    public void onPlayerDropItem(PlayerDropItemEvent event) {
+        Player player = event.getPlayer();
+        UUID uuid = player.getUniqueId();
+
+        if (player.getWorld().equals(limboWorld) || !"AUTHENTICATED".equals(playerState.get(uuid))) {
+            event.setCancelled(true);
+            player.sendMessage(ChatColor.RED + "Вы не можете выбрасывать предметы до авторизации!");
         }
     }
 
@@ -793,9 +802,11 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     private void restorePlayer(Player player) {
         UUID uuid = player.getUniqueId();
 
-        ItemStack[] inv = inventories.get(uuid);
-        if (inv != null) {
-            player.getInventory().setContents(inv);
+        if (hideInventoryEnabled) {
+            ItemStack[] inv = inventories.get(uuid);
+            if (inv != null) {
+                player.getInventory().setContents(inv);
+            }
         }
 
         for (Player onlinePlayer : Bukkit.getOnlinePlayers()) {
@@ -896,7 +907,9 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
         if (!player.getWorld().equals(limboWorld)) {
             lastLocations.remove(uuid);
-            inventories.remove(uuid);
+            if (hideInventoryEnabled) {
+                inventories.remove(uuid);
+            }
         }
 
         if ("AUTHENTICATED".equals(playerState.get(uuid))) {
