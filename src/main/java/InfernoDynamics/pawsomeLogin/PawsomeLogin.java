@@ -530,7 +530,8 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                 1,
                 0, 0, 0,
                 1,
-                new Particle.DustOptions(Color.RED, 1.0f)
+                new Particle.DustOptions(Color.RED, 1.0f),
+                true
         );
     }
 

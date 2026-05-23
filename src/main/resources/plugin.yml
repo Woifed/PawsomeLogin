@@ -15,7 +15,7 @@ commands:
   resetpassword:
     description: Reset player's password
     permission: pawsomelogin.resetpassword
-    aliases: [unregister]
+    aliases: [unregister, deletepassword]
 permissions:
   pawsomelogin.resetpassword:
     default: op
