@@ -253,6 +253,15 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
     }
 
     @EventHandler
+    public void onPlayerLogin(PlayerLoginEvent event) {
+        Player existing = Bukkit.getPlayer(event.getPlayer().getName());
+        if (existing != null && existing.isOnline()) {
+            event.disallow(PlayerLoginEvent.Result.KICK_OTHER,
+                    ChatColor.RED + "Игрок с таким ником уже играет на сервере!");
+        }
+    }
+
+    @EventHandler
     public void onPlayerMove(PlayerMoveEvent event) {
         Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
