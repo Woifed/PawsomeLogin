@@ -1,2 +1,9 @@
 captcha-enabled: false
 hide-inventory: true
+
+premium-auto-login: false # Автовход премиум-игроков (Mojang) без пароля, привязка через /premium link. Нужны online-mode=false и PacketEvents.
+premium-verify-ip: false # Передавать IP клиента в Mojang session server для проверки?
+
+# Перец для усложнения хеширования паролей. Если пусто — генерируется автоматически.
+# НЕ менять вручную: смена значения сделает все сохранённые пароли невалидными.
+password-pepper: ""

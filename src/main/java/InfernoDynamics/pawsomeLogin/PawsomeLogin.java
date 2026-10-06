@@ -12,48 +12,78 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.player.*;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.scheduler.BukkitTask;
+import org.bukkit.util.io.BukkitObjectInputStream;
+import org.bukkit.util.io.BukkitObjectOutputStream;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.security.SecureRandom;
 import java.sql.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.logging.Logger;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.config.Configuration;
 
+import net.kyori.adventure.text.minimessage.MiniMessage;
+
+import com.github.retrooper.packetevents.PacketEvents;
+
 public class PawsomeLogin extends JavaPlugin implements Listener {
 
     private String pepper;
+    private boolean pepperGenerated;
+    private PremiumEncryptionManager encryptionManager;
+    private PremiumPacketListener packetListener;
     private World limboWorld;
     private final Map<UUID, Location> lastLocations = new ConcurrentHashMap<>();
     private final Map<UUID, ItemStack[]> inventories = new ConcurrentHashMap<>();
     private final Map<UUID, Block> captchaBlocks = new ConcurrentHashMap<>();
+    private final Set<Block> limboCaptchaBlocks = new HashSet<>();
     private final Map<UUID, Boolean> captchaPassed = new ConcurrentHashMap<>();
     private final Map<UUID, String> playerState = new ConcurrentHashMap<>();
     private Map<UUID, PlayerData> playersDataCache = new ConcurrentHashMap<>();
+    private final Map<String, UUID> usernameIndex = new ConcurrentHashMap<>();
     private final Map<UUID, Integer> failedLoginAttempts = new ConcurrentHashMap<>();
+    private final Set<UUID> authInProgress = ConcurrentHashMap.newKeySet();
     private final Argon2 argon2 = Argon2Factory.create(Argon2Types.ARGON2id);
     private DatabaseManager databaseManager;
     private final Pattern passwordPattern = Pattern.compile("^(?=.*[A-Za-z])(?=.*\\d).{5,}$");
     private final Map<UUID, Long> sessionExpiry = new ConcurrentHashMap<>();
     private final Map<UUID, String> sessionIPs = new ConcurrentHashMap<>();
+    private final Map<UUID, BukkitTask> activeReminders = new ConcurrentHashMap<>();
     private int cleanupTaskId = -1;
 
     private boolean captchaEnabled = true;
     private boolean hideInventoryEnabled = true;
+    private boolean premiumEnabled = false;
+    private boolean premiumVerifyIp = false;
 
     private Log4JFilter log4JFilter;
+    private PremiumProvider premiumProvider;
+
+    private FileConfiguration messagesConfig;
+    private File messagesFile;
 
     private final Map<UUID, Boolean> captchaCreationInProgress = new ConcurrentHashMap<>();
+
+    private final Map<UUID, org.bukkit.entity.BlockDisplay> captchaDisplays = new HashMap<>();
 
     private static class DatabaseManager {
         private Connection connection;
@@ -77,14 +107,59 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                 stmt.execute("CREATE TABLE IF NOT EXISTS players (" +
                         "uuid TEXT PRIMARY KEY, " +
                         "password_hash TEXT NOT NULL)");
+
+                try {
+                    stmt.execute("ALTER TABLE players ADD COLUMN premium_uuid TEXT");
+                } catch (SQLException ignored) {
+                }
+
+                try {
+                    stmt.execute("ALTER TABLE players ADD COLUMN username TEXT");
+                } catch (SQLException ignored) {
+                }
+
+                stmt.execute("CREATE TABLE IF NOT EXISTS limbo_state (" +
+                        "uuid TEXT PRIMARY KEY, " +
+                        "world TEXT, " +
+                        "x REAL, y REAL, z REAL, " +
+                        "yaw REAL, pitch REAL, " +
+                        "inventory BLOB)");
             }
         }
 
         public void insertPlayer(UUID uuid, String passwordHash) throws SQLException {
-            String sql = "INSERT INTO players(uuid, password_hash) VALUES(?,?)";
+            insertPlayer(uuid, passwordHash, null, null);
+        }
+
+        public void insertPlayer(UUID uuid, String passwordHash, UUID premiumUUID) throws SQLException {
+            insertPlayer(uuid, passwordHash, premiumUUID, null);
+        }
+
+        public void insertPlayer(UUID uuid, String passwordHash, UUID premiumUUID, String username) throws SQLException {
+            String sql = "INSERT INTO players(uuid, password_hash, premium_uuid, username) VALUES(?,?,?,?)";
             try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
                 pstmt.setString(1, uuid.toString());
                 pstmt.setString(2, passwordHash);
+                pstmt.setString(3, premiumUUID != null ? premiumUUID.toString() : null);
+                pstmt.setString(4, username);
+                pstmt.executeUpdate();
+            }
+        }
+
+        public void updateUsername(UUID uuid, String username) throws SQLException {
+            String sql = "UPDATE players SET username = ? WHERE uuid = ?";
+            try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
+                pstmt.setString(1, username);
+                pstmt.setString(2, uuid.toString());
+                pstmt.executeUpdate();
+            }
+        }
+
+        public void updatePremiumUUID(UUID uuid, UUID premiumUUID) throws SQLException {
+            String sql = "UPDATE players SET premium_uuid = ? WHERE uuid = ?";
+            try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
+                pstmt.setString(1, premiumUUID != null ? premiumUUID.toString() : null);
+                pstmt.setString(2, uuid.toString());
                 pstmt.executeUpdate();
             }
         }
@@ -108,16 +183,75 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
         public Map<UUID, PlayerData> loadAllPlayers() throws SQLException {
             Map<UUID, PlayerData> players = new HashMap<>();
-            String sql = "SELECT uuid, password_hash FROM players";
+            String sql = "SELECT uuid, password_hash, premium_uuid, username FROM players";
             try (Statement stmt = connection.createStatement();
                  ResultSet rs = stmt.executeQuery(sql)) {
                 while (rs.next()) {
                     UUID uuid = UUID.fromString(rs.getString("uuid"));
                     String hash = rs.getString("password_hash");
-                    players.put(uuid, new PlayerData(hash));
+                    String premiumUuidStr = rs.getString("premium_uuid");
+                    UUID premiumUUID = premiumUuidStr != null ? UUID.fromString(premiumUuidStr) : null;
+                    players.put(uuid, new PlayerData(hash, premiumUUID, rs.getString("username")));
                 }
             }
             return players;
+        }
+
+        public void saveLimboState(UUID uuid, Location location, byte[] inventory) throws SQLException {
+            String sql = "INSERT INTO limbo_state(uuid, world, x, y, z, yaw, pitch, inventory) VALUES(?,?,?,?,?,?,?,?) " +
+                    "ON CONFLICT(uuid) DO UPDATE SET " +
+                    "world = COALESCE(excluded.world, limbo_state.world), " +
+                    "x = COALESCE(excluded.x, limbo_state.x), " +
+                    "y = COALESCE(excluded.y, limbo_state.y), " +
+                    "z = COALESCE(excluded.z, limbo_state.z), " +
+                    "yaw = COALESCE(excluded.yaw, limbo_state.yaw), " +
+                    "pitch = COALESCE(excluded.pitch, limbo_state.pitch), " +
+                    "inventory = COALESCE(excluded.inventory, limbo_state.inventory)";
+            try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
+                pstmt.setString(1, uuid.toString());
+                if (location != null && location.getWorld() != null) {
+                    pstmt.setString(2, location.getWorld().getName());
+                    pstmt.setDouble(3, location.getX());
+                    pstmt.setDouble(4, location.getY());
+                    pstmt.setDouble(5, location.getZ());
+                    pstmt.setFloat(6, location.getYaw());
+                    pstmt.setFloat(7, location.getPitch());
+                } else {
+                    pstmt.setNull(2, Types.VARCHAR);
+                    pstmt.setNull(3, Types.REAL);
+                    pstmt.setNull(4, Types.REAL);
+                    pstmt.setNull(5, Types.REAL);
+                    pstmt.setNull(6, Types.REAL);
+                    pstmt.setNull(7, Types.REAL);
+                }
+                if (inventory != null) {
+                    pstmt.setBytes(8, inventory);
+                } else {
+                    pstmt.setNull(8, Types.BLOB);
+                }
+                pstmt.executeUpdate();
+            }
+        }
+
+        public LimboState loadLimboState(UUID uuid) throws SQLException {
+            String sql = "SELECT world, x, y, z, yaw, pitch, inventory FROM limbo_state WHERE uuid = ?";
+            try (PreparedStatement pstmt = connection.prepareStatement(sql)) {
+                pstmt.setString(1, uuid.toString());
+                try (ResultSet rs = pstmt.executeQuery()) {
+                    if (!rs.next()) {
+                        return null;
+                    }
+                    return new LimboState(rs.getString("world"), rs.getDouble("x"), rs.getDouble("y"),
+                            rs.getDouble("z"), rs.getFloat("yaw"), rs.getFloat("pitch"), rs.getBytes("inventory"));
+                }
+            }
+        }
+
+        public void deleteLimboState(UUID uuid) throws SQLException {
+            try (PreparedStatement pstmt = connection.prepareStatement("DELETE FROM limbo_state WHERE uuid = ?")) {
+                pstmt.setString(1, uuid.toString());
+                pstmt.executeUpdate();
+            }
         }
 
         public void close() throws SQLException {
@@ -133,8 +267,14 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         reloadConfig();
         captchaEnabled = getConfig().getBoolean("captcha-enabled", true);
         hideInventoryEnabled = getConfig().getBoolean("hide-inventory", true);
+        premiumEnabled = getConfig().getBoolean("premium-auto-login",
+                getConfig().getBoolean("online-mode-premium", false));
 
-        pepper = generateHWID();
+        premiumProvider = new PremiumProvider(getLogger());
+
+        loadMessages();
+
+        pepper = loadPepper();
         setupLimboWorld();
 
         java.util.logging.Filter filter = record -> {
@@ -173,17 +313,28 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             String dbPath = getDataFolder().getAbsolutePath() + "/players.db";
             databaseManager = new DatabaseManager(dbPath);
             playersDataCache = databaseManager.loadAllPlayers();
+            rebuildUsernameIndex();
         } catch (SQLException e) {
             getLogger().severe("Database initialization failed: " + e.getMessage());
             Bukkit.getPluginManager().disablePlugin(this);
             return;
         }
 
+        if (pepperGenerated && !playersDataCache.isEmpty()) {
+            getLogger().warning("A new password pepper was generated, but "
+                    + playersDataCache.size() + " existing accounts were found — "
+                    + "their passwords will no longer match. Set password-pepper in config.yml "
+                    + "to the previous value to keep them working.");
+        }
+
+        initPremium();
+
         getServer().getPluginManager().registerEvents(this, this);
-        Objects.requireNonNull(getCommand("register")).setExecutor(this);
-        Objects.requireNonNull(getCommand("login")).setExecutor(this);
-        Objects.requireNonNull(getCommand("resetpassword")).setExecutor(this);
-        Objects.requireNonNull(getCommand("changepassword")).setExecutor(this);
+        registerPluginCommand("register", "Register a new account", "/register <password> <confirmPassword>", List.of("reg"));
+        registerPluginCommand("login", "Login to your account", "/login <password>", List.of("l"));
+        registerPluginCommand("resetpassword", "Reset your password", "/resetpassword <player> <newPassword>", List.of("unregister"));
+        registerPluginCommand("changepassword", "Change your password", "/changepassword <oldPassword> <newPassword>", List.of());
+        registerPluginCommand("premium", "Link/Unlink premium account", "/premium [link|unlink] [nickname]", List.of());
 
         cleanupTaskId = Bukkit.getScheduler().scheduleSyncRepeatingTask(
                 this,
@@ -193,8 +344,136 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         );
     }
 
+    private void initPremium() {
+        if (!premiumEnabled) {
+            return;
+        }
+
+        if (getServer().getOnlineMode()) {
+            getLogger().warning("premium-auto-login requires online-mode=false in server.properties, "
+                    + "premium verification disabled");
+            premiumEnabled = false;
+            return;
+        }
+
+        premiumVerifyIp = getConfig().getBoolean("premium-verify-ip", false);
+
+        try {
+            if (PacketEvents.getAPI() == null) {
+                getLogger().warning("PacketEvents API not found. Install the PacketEvents plugin "
+                        + "to enable premium verification. Premium verification disabled.");
+                premiumEnabled = false;
+                return;
+            }
+
+            encryptionManager = new PremiumEncryptionManager(getLogger());
+            packetListener = new PremiumPacketListener(encryptionManager, getLogger(), premiumVerifyIp);
+            packetListener.setPremiumCheck(this::isPremiumAccount);
+            packetListener.setPremiumVerifier(this::verifyPremiumAccount);
+            PacketEvents.getAPI().getEventManager().registerListener(packetListener);
+
+            getLogger().info("Premium verification enabled");
+        } catch (NoClassDefFoundError e) {
+            if (e.getMessage() != null && e.getMessage().contains("packetevents")) {
+                getLogger().warning("PacketEvents plugin is not installed, premium verification disabled. "
+                        + "Install PacketEvents and set premium-auto-login: true to enable it.");
+            } else {
+                getLogger().severe("Failed to enable premium verification: " + e);
+            }
+            premiumEnabled = false;
+            encryptionManager = null;
+            packetListener = null;
+        } catch (Throwable t) {
+            getLogger().severe("Failed to enable premium verification: " + t);
+            premiumEnabled = false;
+            encryptionManager = null;
+            packetListener = null;
+        }
+    }
+
+    private void rebuildUsernameIndex() {
+        usernameIndex.clear();
+        for (Map.Entry<UUID, PlayerData> entry : playersDataCache.entrySet()) {
+            String name = entry.getValue().username;
+            if (name != null && !name.isEmpty()) {
+                usernameIndex.put(name.toLowerCase(Locale.ROOT), entry.getKey());
+            }
+        }
+    }
+
+    private static UUID offlineUuid(String username) {
+        return UUID.nameUUIDFromBytes(("OfflinePlayer:" + username)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private PlayerData findAccountByName(String username) {
+        UUID rowUuid = usernameIndex.get(username.toLowerCase(Locale.ROOT));
+        if (rowUuid != null) {
+            PlayerData data = playersDataCache.get(rowUuid);
+            if (data != null) {
+                return data;
+            }
+        }
+        return playersDataCache.get(offlineUuid(username));
+    }
+
+    private boolean isPremiumAccount(String username) {
+        PlayerData data = findAccountByName(username);
+        return data != null && data.isPremium();
+    }
+
+    private boolean verifyPremiumAccount(String username, UUID mojangUuid) {
+        PlayerData data = findAccountByName(username);
+        return data != null && data.isPremium() && mojangUuid.equals(data.premiumUUID);
+    }
+
+    private void rememberUsername(Player player) {
+        UUID uuid = player.getUniqueId();
+        String name = player.getName();
+        PlayerData data = playersDataCache.get(uuid);
+        if (data == null) {
+            return;
+        }
+        if (data.username != null && data.username.equalsIgnoreCase(name)) {
+            return;
+        }
+
+        playersDataCache.put(uuid, new PlayerData(data.passwordHash, data.premiumUUID, name));
+        usernameIndex.put(name.toLowerCase(Locale.ROOT), uuid);
+
+        Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+            try {
+                databaseManager.updateUsername(uuid, name);
+            } catch (SQLException e) {
+                getLogger().warning("Failed to store username for " + uuid + ": " + e.getMessage());
+            }
+        });
+    }
+
+    private void registerPluginCommand(String name, String description, String usage, List<String> aliases) {
+        Command command = new Command(name) {
+            @Override
+            public boolean execute(CommandSender sender, String label, String[] args) {
+                return onCommand(sender, this, label, args);
+            }
+        };
+        command.setDescription(description);
+        command.setUsage(usage);
+        command.setAliases(aliases);
+        Bukkit.getCommandMap().register(getName().toLowerCase(), command);
+    }
+
     @Override
     public void onDisable() {
+        if (packetListener != null) {
+            try {
+                PacketEvents.getAPI().getEventManager().unregisterListener(packetListener);
+            } catch (Throwable ignored) {
+            }
+            packetListener.close();
+            packetListener = null;
+        }
+
         Bukkit.getScheduler().cancelTasks(this);
 
         if (log4JFilter != null) {
@@ -205,6 +484,20 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                 ctx.updateLoggers(config);
             } catch (Exception e) {
                 getLogger().warning("Failed to remove Log4J filter: " + e.getMessage());
+            }
+        }
+
+        for (Player online : Bukkit.getOnlinePlayers()) {
+            UUID uuid = online.getUniqueId();
+            if ("AUTHENTICATED".equals(playerState.get(uuid))) {
+                continue;
+            }
+            persistLimboState(online);
+            if (hideInventoryEnabled) {
+                ItemStack[] items = inventories.get(uuid);
+                if (items != null) {
+                    online.getInventory().setContents(items);
+                }
             }
         }
 
@@ -220,12 +513,21 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             Bukkit.getScheduler().cancelTask(cleanupTaskId);
         }
 
+        clearAllCaptchaBlocks();
+
+        for (org.bukkit.entity.BlockDisplay display : captchaDisplays.values()) {
+            if (display != null && display.isValid()) {
+                display.remove();
+            }
+        }
+
         lastLocations.clear();
         sessionExpiry.clear();
         sessionIPs.clear();
-        sessionExpiry.clear();
         captchaCreationInProgress.clear();
         inventories.clear();
+        captchaDisplays.clear();
+        activeReminders.clear();
     }
 
     private void setupLimboWorld() {
@@ -252,12 +554,39 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         }
     }
 
+    private net.kyori.adventure.text.Component msg(String key, String... args) {
+        String path = key;
+        String template = messagesConfig.getString(path, "<red>" + key + "</red>");
+        if (template == null) template = "<red>" + key + "</red>";
+        for (int i = 0; i < args.length; i += 2) {
+            if (i + 1 < args.length) {
+                template = template.replace(args[i], args[i + 1]);
+            }
+        }
+        return MiniMessage.miniMessage().deserialize(template);
+    }
+
+    private void loadMessages() {
+        messagesFile = new File(getDataFolder(), "messages.yml");
+        if (!messagesFile.exists()) {
+            saveResource("messages.yml", false);
+        }
+        messagesConfig = YamlConfiguration.loadConfiguration(messagesFile);
+    }
+
+    private void stopReminder(UUID uuid) {
+        BukkitTask task = activeReminders.remove(uuid);
+        if (task != null) {
+            task.cancel();
+        }
+    }
+
     @EventHandler
     public void onPlayerLogin(PlayerLoginEvent event) {
         Player existing = Bukkit.getPlayer(event.getPlayer().getName());
         if (existing != null && existing.isOnline()) {
             event.disallow(PlayerLoginEvent.Result.KICK_OTHER,
-                    ChatColor.RED + "Игрок с таким ником уже играет на сервере!");
+                    net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection().serialize(msg("error.already-online")));
         }
     }
 
@@ -266,31 +595,57 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
 
-        if (player.getWorld().equals(limboWorld)) {
-            String state = playerState.get(uuid);
+        String state = playerState.get(uuid);
 
-            if ("AUTHENTICATED".equals(state)) {
-                teleportToSavedLocation(player);
-                player.sendMessage(ChatColor.YELLOW + "Вы были возвращены из лимбо, так как уже авторизованы.");
+        if (!player.getWorld().equals(limboWorld)) {
+            if (state != null && !"AUTHENTICATED".equals(state)) {
+                savePlayerState(player);
+                teleportToLimbo(player);
+                startAuthProcess(player, uuid);
                 event.setCancelled(true);
                 return;
             }
+            return;
+        }
 
-            boolean shouldRestrictMovement = (captchaEnabled && !captchaPassed.getOrDefault(uuid, false))
-                    || !"AUTHENTICATED".equals(state);
+        if ("AUTHENTICATED".equals(state)) {
+            teleportToSavedLocation(player);
+            player.sendMessage(msg("success.restored-from-limbo"));
+            event.setCancelled(true);
+            return;
+        }
 
-            if (shouldRestrictMovement) {
-                Location from = event.getFrom();
-                Location to = event.getTo();
+        boolean shouldRestrictMovement = (captchaEnabled && !captchaPassed.getOrDefault(uuid, false))
+                || !"AUTHENTICATED".equals(state);
 
-                if (to != null && (from.getX() != to.getX()
-                        || from.getY() != to.getY()
-                        || from.getZ() != to.getZ())) {
-                    Location loc = new Location(limboWorld, 0.5, 64, 0.5);
-                    player.teleport(loc);
-                    event.setCancelled(true);
-                }
+        if (shouldRestrictMovement) {
+            Location from = event.getFrom();
+            Location to = event.getTo();
+
+            if (to != null && (from.getX() != to.getX()
+                    || from.getY() != to.getY()
+                    || from.getZ() != to.getZ())) {
+                Location loc = new Location(limboWorld, 0.5, 64, 0.5);
+                player.teleport(loc);
+                event.setCancelled(true);
             }
+        }
+    }
+
+    @EventHandler
+    public void onPlayerRespawn(PlayerRespawnEvent event) {
+        Player player = event.getPlayer();
+        UUID uuid = player.getUniqueId();
+
+        String state = playerState.get(uuid);
+        if (state == null || !"AUTHENTICATED".equals(state)) {
+            event.setRespawnLocation(new Location(limboWorld, 0.5, 64, 0.5));
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                if (player.isOnline() && !"AUTHENTICATED".equals(playerState.get(uuid))) {
+                    teleportToLimbo(player);
+                    startAuthProcess(player, uuid);
+                }
+            }, 5);
         }
     }
 
@@ -301,8 +656,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                 player.getWorld().equals(limboWorld)) {
             if (player.isOnline()) {
                 teleportToSavedLocation(player);
-                player.sendMessage(ChatColor.YELLOW +
-                        "Вы были возвращены из лимбо, так как уже авторизованы.");
+                player.sendMessage(msg("success.restored-from-limbo"));
             }
         }
     }
@@ -318,89 +672,178 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         captchaBlocks.remove(uuid);
         captchaPassed.remove(uuid);
         captchaCreationInProgress.remove(uuid);
+        loadLimboState(uuid);
 
         if (playersDataCache.containsKey(uuid)) {
             playerState.put(uuid, "REGISTERED");
+            rememberUsername(player);
         } else {
             playerState.put(uuid, "UNREGISTERED");
-        }
-
-        if ("AUTHENTICATED".equals(playerState.get(uuid))) {
-            return;
         }
 
         if (!player.getWorld().equals(limboWorld)) {
             savePlayerState(player);
         }
 
-        if (sessionExpiry.containsKey(uuid) && sessionExpiry.get(uuid) > System.currentTimeMillis()) {
+        if (sessionExpiry.containsKey(uuid) && sessionExpiry.get(uuid) > System.currentTimeMillis()
+                && sessionIPs.containsKey(uuid)) {
             String currentIP = player.getAddress().getAddress().getHostAddress();
             String sessionIP = sessionIPs.get(uuid);
 
             if (currentIP.equals(sessionIP)) {
-                playerState.put(uuid, "AUTHENTICATED");
-                teleportToSavedLocation(player);
+                sessionExpiry.remove(uuid);
+                sessionIPs.remove(uuid);
+                restorePlayer(player);
                 new BukkitRunnable() {
                     @Override
                     public void run() {
                         if (player.isOnline()) {
-                            player.sendMessage(ChatColor.GREEN + "Вы недавно играли!");
+                            player.sendMessage(msg("success.recent-session"));
                         }
                     }
                 }.runTaskLater(this, 20);
+                return;
             } else {
                 sessionExpiry.remove(uuid);
                 sessionIPs.remove(uuid);
-                teleportToLimbo(player);
+            }
+        }
 
-                if (!captchaEnabled) {
-                    captchaPassed.put(uuid, true);
+        if (premiumEnabled && packetListener != null) {
+            PremiumPacketListener.VerifiedLogin verified = packetListener.takeVerified(
+                    PremiumPacketListener.addressKey(player.getAddress()), player.getName());
+            PlayerData premiumData = playersDataCache.get(uuid);
+            if (verified != null && premiumData != null
+                    && premiumData.isPremium()
+                    && verified.mojangUuid().equals(premiumData.premiumUUID)) {
+                getLogger().info("Premium auto-login for " + player.getName()
+                        + " (" + verified.mojangUuid() + ")");
+                restorePlayer(player);
+                player.sendMessage(msg("success.premium-login"));
+                return;
+            }
+        }
+
+        teleportToLimbo(player);
+        startAuthProcess(player, uuid);
+    }
+
+    private void startAuthProcess(Player player, UUID uuid) {
+        if (!captchaEnabled) {
+            captchaPassed.put(uuid, true);
+
+            stopReminder(uuid);
+
+            BukkitTask task = new BukkitRunnable() {
+                @Override
+                public void run() {
+                    if (!player.isOnline() || "AUTHENTICATED".equals(playerState.get(uuid))) {
+                        activeReminders.remove(uuid);
+                        this.cancel();
+                        return;
+                    }
                     String state = playerState.get(uuid);
                     if ("REGISTERED".equals(state)) {
-                        player.sendMessage(ChatColor.YELLOW + "Используйте /login для входа");
+                        player.sendMessage(msg("reminder.login"));
                     } else {
-                        player.sendMessage(ChatColor.YELLOW + "Используйте /register для регистрации");
+                        player.sendMessage(msg("reminder.register"));
                     }
-                } else {
-                    new BukkitRunnable() {
-                        @Override
-                        public void run() {
-                            if (player.isOnline()) {
-                                createCaptcha(player);
-                            }
-                        }
-                    }.runTaskLater(this, 5);
                 }
-            }
-        } else {
-            teleportToLimbo(player);
+            }.runTaskTimer(this, 100, 100);
 
-            if (!captchaEnabled) {
-                captchaPassed.put(uuid, true);
-                String state = playerState.get(uuid);
-                if ("REGISTERED".equals(state)) {
-                    player.sendMessage(ChatColor.YELLOW + "Используйте /login для входа");
-                } else {
-                    player.sendMessage(ChatColor.YELLOW + "Используйте /register для регистрации");
-                }
-            } else {
-                new BukkitRunnable() {
-                    @Override
-                    public void run() {
-                        if (player.isOnline()) {
-                            createCaptcha(player);
-                        }
+            activeReminders.put(uuid, task);
+        } else {
+            new BukkitRunnable() {
+                @Override
+                public void run() {
+                    if (player.isOnline()) {
+                        createCaptcha(player);
                     }
-                }.runTaskLater(this, 5);
-            }
+                }
+            }.runTaskLater(this, 5);
         }
     }
 
     private void savePlayerState(Player player) {
-        lastLocations.put(player.getUniqueId(), player.getLocation());
+        UUID uuid = player.getUniqueId();
+        lastLocations.put(uuid, player.getLocation());
 
-        if (hideInventoryEnabled) {
-            inventories.put(player.getUniqueId(), player.getInventory().getContents());
+        if (hideInventoryEnabled && !inventories.containsKey(uuid)) {
+            inventories.put(uuid, player.getInventory().getContents());
+        }
+    }
+
+    private void persistLimboState(Player player) {
+        UUID uuid = player.getUniqueId();
+        Location location = lastLocations.get(uuid);
+        ItemStack[] items = hideInventoryEnabled ? inventories.get(uuid) : null;
+        byte[] inventoryBytes = items != null ? serializeInventory(items) : null;
+
+        if (location == null && inventoryBytes == null) {
+            return;
+        }
+
+        try {
+            databaseManager.saveLimboState(uuid, location, inventoryBytes);
+        } catch (SQLException e) {
+            getLogger().warning("Failed to save limbo state for " + player.getName() + ": " + e.getMessage());
+        }
+    }
+
+    private void loadLimboState(UUID uuid) {
+        if (lastLocations.containsKey(uuid)) {
+            return;
+        }
+
+        LimboState state;
+        try {
+            state = databaseManager.loadLimboState(uuid);
+        } catch (SQLException e) {
+            getLogger().warning("Failed to load limbo state for " + uuid + ": " + e.getMessage());
+            return;
+        }
+        if (state == null) {
+            return;
+        }
+
+        Location location = state.toLocation();
+        if (location != null) {
+            lastLocations.put(uuid, location);
+        }
+
+        if (hideInventoryEnabled && state.inventory() != null && !inventories.containsKey(uuid)) {
+            ItemStack[] items = deserializeInventory(state.inventory());
+            if (items != null) {
+                inventories.put(uuid, items);
+            }
+        }
+    }
+
+    private void deleteLimboState(UUID uuid) {
+        try {
+            databaseManager.deleteLimboState(uuid);
+        } catch (SQLException e) {
+            getLogger().warning("Failed to delete limbo state for " + uuid + ": " + e.getMessage());
+        }
+    }
+
+    private byte[] serializeInventory(ItemStack[] items) {
+        try (ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+             BukkitObjectOutputStream out = new BukkitObjectOutputStream(bytes)) {
+            out.writeObject(items);
+            return bytes.toByteArray();
+        } catch (IOException e) {
+            getLogger().warning("Failed to serialize inventory: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private ItemStack[] deserializeInventory(byte[] data) {
+        try (BukkitObjectInputStream in = new BukkitObjectInputStream(new ByteArrayInputStream(data))) {
+            return (ItemStack[]) in.readObject();
+        } catch (IOException | ClassNotFoundException e) {
+            getLogger().warning("Failed to deserialize inventory: " + e.getMessage());
+            return null;
         }
     }
 
@@ -408,6 +851,11 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         if (player.isInsideVehicle()) {
             player.leaveVehicle();
         }
+        if (!player.getWorld().equals(limboWorld)) {
+            savePlayerState(player);
+        }
+        persistLimboState(player);
+
         Location loc = new Location(limboWorld, 0.5, 64, 0.5);
 
         loc.setYaw(180);
@@ -430,7 +878,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                 @Override
                 public void run() {
                     if (player.isOnline()) {
-                        player.sendMessage(ChatColor.YELLOW + "Пожалуйста, пройдите капчу!");
+                        player.sendMessage(msg("captcha.please-pass"));
                     }
                 }
             }.runTaskLater(this, 40);
@@ -462,6 +910,11 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             oldCaptchaBlock.setType(Material.AIR);
         }
 
+        org.bukkit.entity.BlockDisplay oldDisplay = captchaDisplays.remove(uuid);
+        if (oldDisplay != null && oldDisplay.isValid()) {
+            oldDisplay.remove();
+        }
+
         List<Block> blocks = new ArrayList<>();
 
         blocks.add(loc.clone().add(3, 1, 0).getBlock());
@@ -479,8 +932,10 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
         Block captchaBlock = blocks.get(ThreadLocalRandom.current().nextInt(blocks.size()));
         captchaBlocks.put(uuid, captchaBlock);
+        limboCaptchaBlocks.addAll(blocks);
         captchaPassed.put(uuid, false);
 
+        spawnCaptchaDisplay(player, captchaBlock);
         showParticles(player, captchaBlock);
 
         new BukkitRunnable() {
@@ -489,6 +944,49 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                 captchaCreationInProgress.put(uuid, false);
             }
         }.runTaskLater(this, 10);
+    }
+
+    private void clearAllCaptchaBlocks() {
+        for (Block block : limboCaptchaBlocks) {
+            if (block.getType() == Material.GOLD_BLOCK) {
+                block.setType(Material.AIR);
+            }
+        }
+        limboCaptchaBlocks.clear();
+    }
+
+    private void clearCaptchaBlocksIfUnused(UUID exclude) {
+        if (limboCaptchaBlocks.isEmpty()) {
+            return;
+        }
+        for (Player online : Bukkit.getOnlinePlayers()) {
+            UUID other = online.getUniqueId();
+            if (other.equals(exclude)) {
+                continue;
+            }
+            if (!"AUTHENTICATED".equals(playerState.get(other))
+                    && online.getWorld().equals(limboWorld)
+                    && !captchaPassed.getOrDefault(other, true)) {
+                return;
+            }
+        }
+        clearAllCaptchaBlocks();
+    }
+
+    private void spawnCaptchaDisplay(Player player, Block block) {
+        UUID uuid = player.getUniqueId();
+        Location displayLoc = block.getLocation();
+
+        org.bukkit.entity.BlockDisplay blockDisplay = block.getWorld().spawn(displayLoc, org.bukkit.entity.BlockDisplay.class, display -> {
+            display.setBlock(Bukkit.createBlockData(Material.RED_STAINED_GLASS));
+            display.setGlowing(true);
+            display.setGlowColorOverride(Color.fromRGB(255, 105, 180));
+            display.setPersistent(false);
+            display.setVisibleByDefault(false);
+        });
+
+        player.showEntity(this, blockDisplay);
+        captchaDisplays.put(uuid, blockDisplay);
     }
 
     private void showParticles(Player player, Block block) {
@@ -504,7 +1002,6 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
                     return;
                 }
 
-                World world = block.getWorld();
                 double minX = block.getX();
                 double minY = block.getY();
                 double minZ = block.getZ();
@@ -565,13 +1062,49 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             if (clicked != null && clicked.equals(captchaBlock)) {
                 captchaPassed.put(uuid, true);
                 String state = playerState.get(uuid);
+
                 if ("REGISTERED".equals(state)) {
-                    player.sendMessage(ChatColor.GREEN + "Капча пройдена! Используйте /login для входа");
+                    player.sendMessage(msg("success.captcha-passed-login"));
                 } else {
-                    player.sendMessage(ChatColor.GREEN + "Капча пройдена! Используйте /register для регистрации");
+                    player.sendMessage(msg("success.captcha-passed-register"));
                 }
+
+                stopReminder(uuid);
+
+                org.bukkit.entity.BlockDisplay display = captchaDisplays.remove(uuid);
+                if (display != null && display.isValid()) {
+                    display.remove();
+                }
+                clearCaptchaBlocksIfUnused(uuid);
+
+                BukkitTask task = new BukkitRunnable() {
+                    @Override
+                    public void run() {
+                        if (!player.isOnline() || "AUTHENTICATED".equals(playerState.get(uuid))) {
+                            activeReminders.remove(uuid);
+                            this.cancel();
+                            return;
+                        }
+                        String currentState = playerState.get(uuid);
+                        if ("REGISTERED".equals(currentState)) {
+                            player.sendMessage(msg("reminder.login"));
+                        } else {
+                            player.sendMessage(msg("reminder.register"));
+                        }
+                    }
+                }.runTaskTimer(this, 100, 100);
+
+                activeReminders.put(uuid, task);
+
             } else {
-                player.kickPlayer(ChatColor.RED + "Слишком много неудачных попыток прохождения капчи!");
+                stopReminder(uuid);
+
+                org.bukkit.entity.BlockDisplay display = captchaDisplays.remove(uuid);
+                if (display != null && display.isValid()) {
+                    display.remove();
+                }
+
+                player.kick(msg("kick.captcha-failed"));
                 captchaBlocks.remove(uuid);
                 captchaPassed.remove(uuid);
             }
@@ -585,7 +1118,7 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
         if (player.getWorld().equals(limboWorld) || !"AUTHENTICATED".equals(playerState.get(uuid))) {
             event.setCancelled(true);
-            player.sendMessage(ChatColor.RED + "Вы не можете выбрасывать предметы до авторизации!");
+            player.sendMessage(msg("error.cannot-drop-items"));
         }
     }
 
@@ -595,24 +1128,42 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
 
         if (cmdName.equals("register") || cmdName.equals("reg")) {
             if (!(sender instanceof Player)) {
-                sender.sendMessage(ChatColor.RED + "Эта команда доступна только игрокам!");
+                sender.sendMessage(msg("error.command-only-players"));
                 return true;
             }
-            return handleRegister((Player) sender, args);
+            Player player = (Player) sender;
+            boolean result = handleRegister(player, args);
+
+            if (result && "AUTHENTICATED".equals(playerState.get(player.getUniqueId()))) {
+                stopReminder(player.getUniqueId());
+            }
+            return result;
         } else if (cmdName.equals("login") || cmdName.equals("l")) {
             if (!(sender instanceof Player)) {
-                sender.sendMessage(ChatColor.RED + "Эта команда доступна только игрокам!");
+                sender.sendMessage(msg("error.command-only-players"));
                 return true;
             }
-            return handleLogin((Player) sender, args);
+            Player player = (Player) sender;
+            boolean result = handleLogin(player, args);
+
+            if (result && "AUTHENTICATED".equals(playerState.get(player.getUniqueId()))) {
+                stopReminder(player.getUniqueId());
+            }
+            return result;
         } else if (cmdName.equals("changepassword")) {
             if (!(sender instanceof Player)) {
-                sender.sendMessage(ChatColor.RED + "Эта команда доступна только игрокам!");
+                sender.sendMessage(msg("error.command-only-players"));
                 return true;
             }
             return handleChangePassword((Player) sender, args);
         } else if (cmdName.equals("resetpassword") || cmdName.equals("unregister")) {
             return handleResetPassword(sender, args);
+        } else if (cmdName.equals("premium")) {
+            if (!(sender instanceof Player)) {
+                sender.sendMessage(msg("error.command-only-players"));
+                return true;
+            }
+            return handlePremiumCommand((Player) sender, args);
         } else {
             return false;
         }
@@ -622,32 +1173,32 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         UUID uuid = player.getUniqueId();
 
         if (captchaEnabled && !captchaPassed.getOrDefault(uuid, false)) {
-            player.sendMessage(ChatColor.RED + "Сначала пройдите капчу!");
+            player.sendMessage(msg("captcha.first-pass"));
             return true;
         }
 
         if (args.length < 2) {
-            player.sendMessage(ChatColor.RED + "Использование: /register <пароль> <подтверждение>");
+            player.sendMessage(msg("usage.register"));
             return true;
         }
 
         if (!args[0].equals(args[1])) {
-            player.sendMessage(ChatColor.RED + "Пароли не совпадают!");
+            player.sendMessage(msg("error.passwords-not-match"));
             return true;
         }
 
         if (args[0].length() < 8) {
-            player.sendMessage(ChatColor.RED + "Пароль должен быть не менее 8 символов!");
+            player.sendMessage(msg("error.password-too-short"));
             return true;
         }
 
         if (!passwordPattern.matcher(args[0]).matches()) {
-            player.sendMessage(ChatColor.RED + "Пароль должен содержать буквы и цифры!");
+            player.sendMessage(msg("error.password-requirements"));
             return true;
         }
 
         if (playersDataCache.containsKey(uuid)) {
-            player.sendMessage(ChatColor.RED + "Вы уже зарегистрированы!");
+            player.sendMessage(msg("error.already-registered"));
             return true;
         }
 
@@ -659,37 +1210,55 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         UUID uuid = player.getUniqueId();
 
         if (captchaEnabled && !captchaPassed.getOrDefault(uuid, false)) {
-            player.sendMessage(ChatColor.RED + "Сначала пройдите капчу!");
+            player.sendMessage(msg("captcha.first-pass"));
             return true;
         }
 
         if (args.length < 1) {
-            player.sendMessage(ChatColor.RED + "Использование: /login <пароль>");
+            player.sendMessage(msg("usage.login"));
             return true;
         }
 
         PlayerData data = playersDataCache.get(uuid);
         if (data == null) {
-            player.sendMessage(ChatColor.RED + "Сначала зарегистрируйтесь!");
+            player.sendMessage(msg("error.not-registered"));
             return true;
         }
 
-        if (verifyPassword(args[0], data.passwordHash)) {
-            restorePlayer(player);
-            player.sendMessage(ChatColor.GREEN + "Вход выполнен успешно!");
-            failedLoginAttempts.remove(uuid);
+        if (!authInProgress.add(uuid)) {
+            player.sendMessage(msg("error.auth-in-progress"));
             return true;
         }
 
-        int attempts = failedLoginAttempts.getOrDefault(uuid, 0) + 1;
-        failedLoginAttempts.put(uuid, attempts);
+        String password = args[0];
+        String passwordHash = data.passwordHash;
 
-        if (attempts >= 3) {
-            player.kickPlayer(ChatColor.RED + "Слишком много неудачных попыток входа!");
-            failedLoginAttempts.remove(uuid);
-        } else {
-            player.sendMessage(ChatColor.RED + "Неверный пароль! Попыток: " + attempts + "/3");
-        }
+        Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+            boolean valid = verifyPassword(password, passwordHash);
+            Bukkit.getScheduler().runTask(this, () -> {
+                authInProgress.remove(uuid);
+                if (!player.isOnline()) {
+                    return;
+                }
+
+                if (valid) {
+                    restorePlayer(player);
+                    player.sendMessage(msg("success.login"));
+                    failedLoginAttempts.remove(uuid);
+                    return;
+                }
+
+                int attempts = failedLoginAttempts.getOrDefault(uuid, 0) + 1;
+                failedLoginAttempts.put(uuid, attempts);
+
+                if (attempts >= 3) {
+                    player.kick(msg("kick.login-attempts"));
+                    failedLoginAttempts.remove(uuid);
+                } else {
+                    player.sendMessage(msg("error.wrong-password", "%attempts%", String.valueOf(attempts)));
+                }
+            });
+        });
         return true;
     }
 
@@ -697,13 +1266,13 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         if (sender instanceof Player) {
             Player player = (Player) sender;
             if (!player.hasPermission("pawsomelogin.resetpassword")) {
-                player.sendMessage(ChatColor.RED + "У вас нет прав на использование этой команды!");
+                player.sendMessage(msg("error.no-permission"));
                 return true;
             }
         }
 
         if (args.length < 1) {
-            sender.sendMessage(ChatColor.RED + "Использование: /resetpassword <никнейм>");
+            sender.sendMessage(msg("usage.resetpassword"));
             return true;
         }
 
@@ -711,9 +1280,9 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         boolean result = resetPassword(username);
 
         if (result) {
-            sender.sendMessage(ChatColor.GREEN + "Пароль для игрока " + username + " был успешно сброшен!");
+            sender.sendMessage(msg("success.reset-password", "%player%", username));
         } else {
-            sender.sendMessage(ChatColor.RED + "Не удалось сбросить пароль. Игрок " + username + " не найден или не зарегистрирован.");
+            sender.sendMessage(msg("error.reset-password-failed", "%player%", username));
         }
         return true;
     }
@@ -725,7 +1294,22 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         if (playersDataCache.containsKey(uuid)) {
             try {
                 databaseManager.deletePlayer(uuid);
-                playersDataCache.remove(uuid);
+                PlayerData removed = playersDataCache.remove(uuid);
+                if (removed != null && removed.username != null) {
+                    usernameIndex.remove(removed.username.toLowerCase(Locale.ROOT), uuid);
+                }
+
+                playerState.remove(uuid);
+                sessionExpiry.remove(uuid);
+                sessionIPs.remove(uuid);
+                failedLoginAttempts.remove(uuid);
+                stopReminder(uuid);
+
+                Player online = Bukkit.getPlayer(uuid);
+                if (online != null && online.isOnline()) {
+                    online.kick(msg("kick.password-reset"));
+                }
+
                 getLogger().info("Пароль для игрока " + username + " (" + uuid + ") был сброшен.");
                 return true;
             } catch (SQLException e) {
@@ -740,71 +1324,102 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         UUID uuid = player.getUniqueId();
 
         if (!"AUTHENTICATED".equals(playerState.get(uuid))) {
-            player.sendMessage(ChatColor.RED + "Вы должны быть авторизованы!");
+            player.sendMessage(msg("error.not-authenticated"));
             return true;
         }
 
         if (args.length < 3) {
-            player.sendMessage(ChatColor.RED + "Использование: /changepassword <старый_пароль> <новый_пароль> <подтверждение>");
+            player.sendMessage(msg("usage.changepassword"));
             return true;
         }
 
         PlayerData data = playersDataCache.get(uuid);
         if (data == null) {
-            player.sendMessage(ChatColor.RED + "Вы не зарегистрированы!");
-            return true;
-        }
-
-        if (!verifyPassword(args[0], data.passwordHash)) {
-            player.sendMessage(ChatColor.RED + "Неверный старый пароль!");
+            player.sendMessage(msg("error.not-registered"));
             return true;
         }
 
         if (!args[1].equals(args[2])) {
-            player.sendMessage(ChatColor.RED + "Новые пароли не совпадают!");
+            player.sendMessage(msg("error.new-passwords-not-match"));
             return true;
         }
 
-        if (args[1].length() < 5) {
-            player.sendMessage(ChatColor.RED + "Новый пароль слишком короткий!");
+        if (args[1].length() < 8) {
+            player.sendMessage(msg("error.new-password-too-short"));
             return true;
         }
 
         if (!passwordPattern.matcher(args[1]).matches()) {
-            player.sendMessage(ChatColor.RED + "Новый пароль должен содержать буквы и цифры!");
+            player.sendMessage(msg("error.new-password-requirements"));
             return true;
         }
 
-        String newHash = hashPassword(args[1]);
-        playersDataCache.put(uuid, new PlayerData(newHash));
-        try {
-            databaseManager.updatePlayerPassword(uuid, newHash);
-        } catch (SQLException e) {
-            player.sendMessage(ChatColor.RED + "Ошибка изменения пароля!");
-            getLogger().severe("Password update failed for " + uuid + ": " + e.getMessage());
+        if (!authInProgress.add(uuid)) {
+            player.sendMessage(msg("error.auth-in-progress"));
             return true;
         }
 
-        player.sendMessage(ChatColor.GREEN + "Пароль успешно изменен!");
+        String oldPassword = args[0];
+        String newPassword = args[1];
+        String oldHash = data.passwordHash;
+
+        Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+            if (!verifyPassword(oldPassword, oldHash)) {
+                Bukkit.getScheduler().runTask(this, () -> {
+                    authInProgress.remove(uuid);
+                    if (player.isOnline()) {
+                        player.sendMessage(msg("error.old-password-wrong"));
+                    }
+                });
+                return;
+            }
+
+            String newHash = hashPassword(newPassword);
+            try {
+                databaseManager.updatePlayerPassword(uuid, newHash);
+            } catch (SQLException e) {
+                getLogger().severe("Password update failed for " + uuid + ": " + e.getMessage());
+                Bukkit.getScheduler().runTask(this, () -> {
+                    authInProgress.remove(uuid);
+                    if (player.isOnline()) {
+                        player.sendMessage(msg("error.change-password-error"));
+                    }
+                });
+                return;
+            }
+
+            Bukkit.getScheduler().runTask(this, () -> {
+                authInProgress.remove(uuid);
+                PlayerData latest = playersDataCache.get(uuid);
+                if (latest != null) {
+                    playersDataCache.put(uuid, new PlayerData(newHash, latest.premiumUUID, latest.username));
+                }
+                if (player.isOnline()) {
+                    player.sendMessage(msg("success.change-password"));
+                }
+            });
+        });
         return true;
     }
 
     private void registerPlayer(Player player, String password) {
         UUID uuid = player.getUniqueId();
+        String name = player.getName();
         Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
             String hash = hashPassword(password);
             try {
-                databaseManager.insertPlayer(uuid, hash);
+                databaseManager.insertPlayer(uuid, hash, null, name);
                 Bukkit.getScheduler().runTask(this, () -> {
-                    playersDataCache.put(uuid, new PlayerData(hash));
+                    playersDataCache.put(uuid, new PlayerData(hash, null, name));
+                    usernameIndex.put(name.toLowerCase(Locale.ROOT), uuid);
                     playerState.put(uuid, "REGISTERED");
                     restorePlayer(player);
-                    player.sendMessage(ChatColor.GREEN + "Регистрация успешна! Добро пожаловать!");
+                    player.sendMessage(msg("success.register"));
                 });
             } catch (SQLException e) {
                 getLogger().severe("Player registration failed for " + uuid + ": " + e.getMessage());
                 Bukkit.getScheduler().runTask(this, () ->
-                        player.sendMessage(ChatColor.RED + "Ошибка регистрации!"));
+                        player.sendMessage(msg("error.register-error")));
             }
         });
     }
@@ -833,6 +1448,15 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         captchaBlocks.remove(uuid);
         captchaPassed.remove(uuid);
         captchaCreationInProgress.remove(uuid);
+        clearCaptchaBlocksIfUnused(uuid);
+        deleteLimboState(uuid);
+
+        org.bukkit.entity.BlockDisplay display = captchaDisplays.remove(uuid);
+        if (display != null && display.isValid()) {
+            display.remove();
+        }
+
+        stopReminder(uuid);
     }
 
     private void teleportToSavedLocation(Player player) {
@@ -901,9 +1525,9 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         String state = playerState.get(player.getUniqueId());
 
         if ("REGISTERED".equals(state)) {
-            player.sendMessage(ChatColor.RED + "Пожалуйста, войдите с помощью /login <пароль>");
+            player.sendMessage(msg("info.use-login-cmd"));
         } else {
-            player.sendMessage(ChatColor.RED + "Пожалуйста, зарегистрируйтесь с помощью /register <пароль> <подтверждение>");
+            player.sendMessage(msg("info.use-register-cmd"));
         }
     }
 
@@ -915,6 +1539,15 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
         }
         UUID uuid = player.getUniqueId();
 
+        boolean authenticated = "AUTHENTICATED".equals(playerState.get(uuid));
+        if (!authenticated) {
+            persistLimboState(player);
+        }
+
+        if (premiumEnabled && packetListener != null) {
+            packetListener.removeVerified(PremiumPacketListener.addressKey(player.getAddress()));
+        }
+
         if (!player.getWorld().equals(limboWorld)) {
             lastLocations.remove(uuid);
             if (hideInventoryEnabled) {
@@ -922,29 +1555,211 @@ public class PawsomeLogin extends JavaPlugin implements Listener {
             }
         }
 
-        if ("AUTHENTICATED".equals(playerState.get(uuid))) {
+        if (authenticated) {
             sessionExpiry.put(uuid, System.currentTimeMillis() + 10 * 60 * 1000);
             String ip = player.getAddress().getAddress().getHostAddress();
             sessionIPs.put(uuid, ip);
+        } else {
+            sessionExpiry.remove(uuid);
+            sessionIPs.remove(uuid);
         }
 
         captchaBlocks.remove(uuid);
         captchaPassed.remove(uuid);
+        clearCaptchaBlocksIfUnused(uuid);
         playerState.remove(uuid);
         failedLoginAttempts.remove(uuid);
+        authInProgress.remove(uuid);
         captchaCreationInProgress.remove(uuid);
-    }
 
-    private static class PlayerData {
-        final String passwordHash;
+        stopReminder(uuid);
 
-        PlayerData(String passwordHash) {
-            this.passwordHash = passwordHash;
+        org.bukkit.entity.BlockDisplay display = captchaDisplays.remove(uuid);
+        if (display != null && display.isValid()) {
+            display.remove();
         }
     }
 
-    private String generateHWID() {
-        return "egwgtj24iyt2812fmm;lpqt";
+    static class PlayerData {
+        final String passwordHash;
+        final UUID premiumUUID;
+        final String username;
+
+        PlayerData(String passwordHash) {
+            this(passwordHash, null, null);
+        }
+
+        PlayerData(String passwordHash, UUID premiumUUID) {
+            this(passwordHash, premiumUUID, null);
+        }
+
+        PlayerData(String passwordHash, UUID premiumUUID, String username) {
+            this.passwordHash = passwordHash;
+            this.premiumUUID = premiumUUID;
+            this.username = username;
+        }
+
+        boolean isPremium() {
+            return premiumUUID != null;
+        }
+    }
+
+    record LimboState(String world, double x, double y, double z, float yaw, float pitch, byte[] inventory) {
+        Location toLocation() {
+            if (world == null) {
+                return null;
+            }
+            World target = Bukkit.getWorld(world);
+            if (target == null) {
+                return null;
+            }
+            return new Location(target, x, y, z, yaw, pitch);
+        }
+    }
+
+    private String loadPepper() {
+        String configured = getConfig().getString("password-pepper", "");
+        if (configured != null && !configured.isEmpty()) {
+            return configured;
+        }
+
+        byte[] raw = new byte[32];
+        new SecureRandom().nextBytes(raw);
+        String generated = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
+        pepperGenerated = true;
+
+        File configFile = new File(getDataFolder(), "config.yml");
+        try {
+            String text = configFile.exists()
+                    ? new String(Files.readAllBytes(configFile.toPath()), StandardCharsets.UTF_8)
+                    : "";
+            String line = "password-pepper: \"" + generated + "\"";
+            Matcher matcher = Pattern.compile("(?m)^password-pepper:.*$").matcher(text);
+            if (matcher.find()) {
+                text = matcher.replaceFirst(Matcher.quoteReplacement(line));
+            } else {
+                if (!text.isEmpty() && !text.endsWith("\n")) {
+                    text += "\n";
+                }
+                text += line + "\n";
+            }
+            Files.write(configFile.toPath(), text.getBytes(StandardCharsets.UTF_8));
+            reloadConfig();
+            getLogger().info("Generated a new password pepper and stored it in config.yml");
+        } catch (IOException e) {
+            getLogger().severe("Failed to store password pepper in config.yml: " + e.getMessage());
+        }
+        return generated;
+    }
+
+    private boolean handlePremiumCommand(Player player, String[] args) {
+        if (!premiumEnabled) {
+            player.sendMessage(msg("error.premium-not-available"));
+            return true;
+        }
+
+        if (!"AUTHENTICATED".equals(playerState.get(player.getUniqueId()))) {
+            player.sendMessage(msg("error.not-authenticated"));
+            return true;
+        }
+
+        if (args.length < 1) {
+            player.sendMessage(msg("usage.premium"));
+            return true;
+        }
+
+        String subCommand = args[0].toLowerCase();
+        UUID uuid = player.getUniqueId();
+
+        if (subCommand.equals("link")) {
+            String targetName = args.length >= 2 ? args[1] : player.getName();
+            if (!targetName.equalsIgnoreCase(player.getName())) {
+                player.sendMessage(msg("error.premium-name-mismatch"));
+                return true;
+            }
+
+            PlayerData data = playersDataCache.get(uuid);
+
+            if (data != null && data.isPremium()) {
+                player.sendMessage(msg("success.premium-linked"));
+                return true;
+            }
+
+            Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+                PremiumProvider.PremiumUser premiumUser = premiumProvider.getUserForName(targetName);
+
+                Bukkit.getScheduler().runTask(this, () -> {
+                    if (!player.isOnline()) return;
+
+                    if (premiumUser == null) {
+                        player.sendMessage(msg("error.premium-not-premium"));
+                        return;
+                    }
+
+                    for (Map.Entry<UUID, PlayerData> entry : playersDataCache.entrySet()) {
+                        if (entry.getValue() != null && entry.getValue().isPremium()
+                                && entry.getValue().premiumUUID.equals(premiumUser.uuid())
+                                && !entry.getKey().equals(uuid)) {
+                            player.sendMessage(msg("error.premium-already-linked"));
+                            return;
+                        }
+                    }
+
+                    PlayerData currentData = playersDataCache.get(uuid);
+                    if (currentData == null) {
+                        player.sendMessage(msg("error.premium-not-premium"));
+                        return;
+                    }
+                    UUID premiumUuid = premiumUser.uuid();
+
+                    Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+                        try {
+                            databaseManager.updatePremiumUUID(uuid, premiumUuid);
+                            Bukkit.getScheduler().runTask(this, () -> {
+                                PlayerData latest = playersDataCache.get(uuid);
+                                if (latest == null) {
+                                    return;
+                                }
+                                playersDataCache.put(uuid,
+                                        new PlayerData(latest.passwordHash, premiumUuid, latest.username));
+                                player.sendMessage(msg("success.premium-linked"));
+                            });
+                        } catch (SQLException e) {
+                            getLogger().warning("Failed to link premium UUID for " + player.getName() + ": " + e.getMessage());
+                            Bukkit.getScheduler().runTask(this, () ->
+                                    player.sendMessage(msg("error.change-password-error")));
+                        }
+                    });
+                });
+            });
+        } else if (subCommand.equals("unlink")) {
+            PlayerData data = playersDataCache.get(uuid);
+            if (data == null || !data.isPremium()) {
+                player.sendMessage(msg("error.premium-not-linked"));
+                return true;
+            }
+
+            Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+                try {
+                    databaseManager.updatePremiumUUID(uuid, null);
+                    Bukkit.getScheduler().runTask(this, () -> {
+                        PlayerData latest = playersDataCache.get(uuid);
+                        if (latest != null) {
+                            playersDataCache.put(uuid, new PlayerData(latest.passwordHash, null, latest.username));
+                        }
+                        player.sendMessage(msg("success.premium-unlinked"));
+                    });
+                } catch (SQLException e) {
+                    getLogger().warning("Failed to unlink premium UUID for " + player.getName() + ": " + e.getMessage());
+                    Bukkit.getScheduler().runTask(this, () ->
+                            player.sendMessage(msg("error.change-password-error")));
+                }
+            });
+        } else {
+            player.sendMessage(msg("usage.premium"));
+        }
+
+        return true;
     }
 
     private void cleanupExpiredSessions() {
