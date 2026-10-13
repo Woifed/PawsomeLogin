@@ -1,4 +1,4 @@
-package InfernoDynamics.pawsomeLogin;
+package InfernoDynamics.pawsomeLogin.premium;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -31,7 +31,7 @@ public class PremiumEncryptionManager {
         KeyPairGenerator keyGen = KeyPairGenerator.getInstance("RSA");
         keyGen.initialize(2048);
         this.rsaKeyPair = keyGen.generateKeyPair();
-        logger.info("RSA key pair generated for premium verification");
+        logger.info("Сгенерирована пара RSA-ключей для проверки премиум-аккаунтов");
     }
 
     public byte[] generateVerifyToken() {
@@ -95,7 +95,7 @@ public class PremiumEncryptionManager {
                 return new VerifiedPremium(uuid, name);
             }
         } catch (Exception e) {
-            logger.warning("Mojang session verification failed for " + username + ": " + e.getMessage());
+            logger.warning("Не удалось проверить сессию Mojang для " + username + ": " + e.getMessage());
         }
         return null;
     }

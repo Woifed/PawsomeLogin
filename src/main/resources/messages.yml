@@ -10,6 +10,7 @@ success:
   premium-login: "<b><gradient:#2AFF30:#00FFAA>Вы вошли как премиум игрок!</gradient></b>"
   premium-linked: "<b><gradient:#2AFF30:#00FFAA>Премиум аккаунт привязан!</gradient></b>"
   premium-unlinked: "<b><gradient:#FFDEF0:#FFA5EA>Премиум аккаунт отвязан!</gradient></b>"
+  premium-unlinked-target: "<b><gradient:#FFDEF0:#FFA5EA>Премиум аккаунт игрока <white>%player%</white> отвязан!</gradient></b>"
 error:
   already-online: "<b><red>Игрок с таким ником уже играет на сервере!</red></b>"
   already-registered: "<b><gradient:#FFDEF0:#FFA5EA>Вы уже зарегистрированы!</gradient></b>"
@@ -29,6 +30,7 @@ error:
   no-permission: "<b><gradient:#FFDEF0:#FFA5EA>У вас нет прав на использование этой команды!</gradient></b>"
   reset-password-failed: "<b><gradient:#FFDEF0:#FFA5EA>Не удалось сбросить пароль. Игрок <white>%player%</white> не найден или не зарегистрирован.</gradient></b>"
   cannot-drop-items: "<b><gradient:#FFDEF0:#FFA5EA>Вы не можете выбрасывать предметы до авторизации!</gradient></b>"
+  cannot-use-items: "<b><gradient:#FFDEF0:#FFA5EA>Вы не можете использовать предметы до авторизации!</gradient></b>"
   captcha-failed: "<b><gradient:#FFDEF0:#FFA5EA>Слишком много неудачных попыток прохождения капчи!</gradient></b>"
   command-only-players: "<b><gradient:#FFDEF0:#FFA5EA>Эта команда доступна только игрокам!</gradient></b>"
   auth-in-progress: "<b><gradient:#FFDEF0:#FFA5EA>Пожалуйста, подождите — идёт проверка пароля...</gradient></b>"
@@ -36,12 +38,18 @@ error:
   premium-not-premium: "<b><gradient:#FFDEF0:#FFA5EA>Этот никнейм не является премиум аккаунтом!</gradient></b>"
   premium-already-linked: "<b><gradient:#FFDEF0:#FFA5EA>Этот премиум аккаунт уже привязан к другому игроку!</gradient></b>"
   premium-not-linked: "<b><gradient:#FFDEF0:#FFA5EA>У вас нет привязанного премиум аккаунта!</gradient></b>"
+  premium-link-already: "<b><gradient:#2AFF30:#00FFAA>Ваш премиум аккаунт уже привязан!</gradient></b>"
+  premium-unlink-already: "<b><gradient:#FFDEF0:#FFA5EA>Ваш премиум аккаунт уже отвязан!</gradient></b>"
   premium-name-mismatch: "<b><gradient:#FFDEF0:#FFA5EA>Привязать можно только свой никнейм!</gradient></b>"
+  premium-not-linked-target: "<b><gradient:#FFDEF0:#FFA5EA>Не удалось отвязать: игрок <white>%player%</white> не найден или у него нет привязанного премиум аккаунта!</gradient></b>"
+  premium-confirm-expired: "<b><gradient:#FFDEF0:#FFA5EA>Подтверждение не выполнено или устарело. Выполните команду заново.</gradient></b>"
 info:
   use-login: "<b><gradient:#FFDEF0:#FFA5EA>Используйте /login для входа</gradient></b>"
   use-register: "<b><gradient:#FFDEF0:#FFA5EA>Используйте /register для регистрации</gradient></b>"
   use-login-cmd: "<b><gradient:#FFDEF0:#FFA5EA>Пожалуйста, войдите с помощью /login <пароль></gradient></b>"
   use-register-cmd: "<b><gradient:#FFDEF0:#FFA5EA>Пожалуйста, зарегистрируйтесь с помощью /register <пароль> <подтверждение></gradient></b>"
+  premium-link-confirm: "<b><gradient:#FFDEF0:#FFA5EA>Подтвердите привязку премиум аккаунта — требуется лицензия Minecraft. После подтверждения вас кикнет для проверки лицензии: <click:run_command:'/premium confirm link'><hover:show_text:'Нажмите, чтобы подтвердить'><underline><green>[Подтвердить]</green></underline></hover></click></gradient></b>"
+  premium-unlink-confirm: "<b><gradient:#FFDEF0:#FFA5EA>Подтвердите отвязку премиум аккаунта: <click:run_command:'/premium confirm unlink'><hover:show_text:'Нажмите, чтобы подтвердить'><underline><green>[Подтвердить]</green></underline></hover></click></gradient></b>"
 captcha:
   please-pass: "<b><gradient:#FFDEF0:#FFA5EA>Пожалуйста, пройдите капчу!</gradient></b>"
   first-pass: "<b><gradient:#FFDEF0:#FFA5EA>Сначала пройдите капчу!</gradient></b>"
@@ -49,6 +57,8 @@ kick:
   captcha-failed: "<b><gradient:#FFDEF0:#FFA5EA>Слишком много неудачных попыток прохождения капчи!</gradient></b>"
   login-attempts: "<b><gradient:#FFDEF0:#FFA5EA>Слишком много неудачных попыток входа!</gradient></b>"
   password-reset: "<b><gradient:#FFDEF0:#FFA5EA>Ваш пароль был удалён. Войдите снова с помощью /register</gradient></b>"
+  premium-link-verify: "<b><gradient:#FFDEF0:#FFA5EA>Проверка лицензии... Перезайдите на сервер, чтобы завершить привязку премиум аккаунта.</gradient></b>"
+  premium-unlink: "<b><gradient:#FFDEF0:#FFA5EA>Премиум аккаунт отвязан. Перезайдите на сервер.</gradient></b>"
 usage:
   register: "<b><gradient:#FFDEF0:#FFA5EA>Использование: /register <пароль> <подтверждение></gradient></b>"
   login: "<b><gradient:#FFDEF0:#FFA5EA>Использование: /login <пароль></gradient></b>"

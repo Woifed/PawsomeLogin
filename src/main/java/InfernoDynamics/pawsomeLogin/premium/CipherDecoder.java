@@ -1,4 +1,4 @@
-package InfernoDynamics.pawsomeLogin;
+package InfernoDynamics.pawsomeLogin.premium;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;

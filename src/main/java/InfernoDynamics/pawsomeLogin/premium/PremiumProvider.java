@@ -1,4 +1,4 @@
-package InfernoDynamics.pawsomeLogin;
+package InfernoDynamics.pawsomeLogin.premium;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -74,22 +74,22 @@ public class PremiumProvider {
                     return null;
                 }
                 case 429 -> {
-                    logger.warning("Mojang API rate limited for player: " + name);
+                    logger.warning("API Mojang превысил лимит запросов для игрока: " + name);
                     return null;
                 }
                 default -> {
-                    logger.warning("Mojang API returned status " + connection.getResponseCode() + " for player: " + name);
+                    logger.warning("API Mojang вернул статус " + connection.getResponseCode() + " для игрока: " + name);
                     return null;
                 }
             }
         } catch (SocketTimeoutException e) {
-            logger.warning("Mojang API timed out for player: " + name);
+            logger.warning("Превышено время ожидания ответа API Mojang для игрока: " + name);
             return null;
         } catch (IOException e) {
-            logger.warning("Failed to query Mojang API for player " + name + ": " + e.getMessage());
+            logger.warning("Не удалось выполнить запрос к API Mojang для игрока " + name + ": " + e.getMessage());
             return null;
         } catch (Exception e) {
-            logger.warning("Error parsing Mojang API response for player " + name + ": " + e.getMessage());
+            logger.warning("Ошибка разбора ответа API Mojang для игрока " + name + ": " + e.getMessage());
             return null;
         }
     }
@@ -122,7 +122,7 @@ public class PremiumProvider {
                 }
             }
         } catch (Exception e) {
-            logger.warning("Failed to query PlayerDB for player " + name + ": " + e.getMessage());
+            logger.warning("Не удалось выполнить запрос к PlayerDB для игрока " + name + ": " + e.getMessage());
             return null;
         }
     }
@@ -153,10 +153,10 @@ public class PremiumProvider {
                 }
             }
         } catch (SocketTimeoutException e) {
-            logger.warning("Minetools API timed out for player: " + name);
+            logger.warning("Превышено время ожидания ответа API Minetools для игрока: " + name);
             return null;
         } catch (Exception e) {
-            logger.warning("Failed to query Minetools for player " + name + ": " + e.getMessage());
+            logger.warning("Не удалось выполнить запрос к Minetools для игрока " + name + ": " + e.getMessage());
             return null;
         }
     }

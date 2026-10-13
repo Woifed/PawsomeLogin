@@ -1,4 +1,4 @@
-package InfernoDynamics.pawsomeLogin;
+package InfernoDynamics.pawsomeLogin.log;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.Marker;

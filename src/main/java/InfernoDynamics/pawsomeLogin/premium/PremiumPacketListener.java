@@ -1,4 +1,4 @@
-package InfernoDynamics.pawsomeLogin;
+package InfernoDynamics.pawsomeLogin.premium;
 
 import com.github.retrooper.packetevents.event.PacketListenerAbstract;
 import com.github.retrooper.packetevents.event.PacketListenerPriority;
@@ -65,6 +65,7 @@ public class PremiumPacketListener extends PacketListenerAbstract {
 
     private Predicate<String> premiumCheck;
     private BiPredicate<String, UUID> premiumVerifier;
+    private BiPredicate<String, UUID> linkCompleter;
 
     private static final class Session {
         final User user;
@@ -100,6 +101,10 @@ public class PremiumPacketListener extends PacketListenerAbstract {
         this.premiumVerifier = premiumVerifier;
     }
 
+    public void setLinkCompleter(BiPredicate<String, UUID> linkCompleter) {
+        this.linkCompleter = linkCompleter;
+    }
+
     public static String addressKey(SocketAddress address) {
         if (!(address instanceof InetSocketAddress inet)) {
             return "";
@@ -114,8 +119,8 @@ public class PremiumPacketListener extends PacketListenerAbstract {
             return null;
         }
         if (username == null || !verified.username().equalsIgnoreCase(username)) {
-            logger.warning("Premium login rejected: handshake was for "
-                    + verified.username() + " but player joined as " + username);
+            logger.warning("Премиум-вход отклонён: handshake был для "
+                    + verified.username() + ", но игрок подключился как " + username);
             return null;
         }
         if (System.currentTimeMillis() - verified.timestamp() > VERIFIED_TTL_MS) {
@@ -207,14 +212,14 @@ public class PremiumPacketListener extends PacketListenerAbstract {
         Session session = new Session(user, channel, username, addressKey(user.getAddress()), verifyToken);
         sessions.put(user, session);
 
-        logger.info("Starting premium handshake for " + username);
+        logger.info("Проверка лицензии " + username);
         user.sendPacketSilently(new WrapperLoginServerEncryptionRequest(
                 "", encryptionManager.getEncodedPublicKey(), verifyToken));
 
         try {
             channel.eventLoop().schedule(() -> {
                 if (session.state == State.PENDING || session.state == State.VERIFYING) {
-                    logger.warning("Premium verification timed out for " + session.username);
+                    logger.warning("Игрок " + session.username + " не прошёл проверку лицензии");
                     resolve(session, false, null);
                 }
             }, TIMEOUT_SECONDS, TimeUnit.SECONDS);
@@ -228,7 +233,7 @@ public class PremiumPacketListener extends PacketListenerAbstract {
             WrapperLoginClientEncryptionResponse response = new WrapperLoginClientEncryptionResponse(event);
             byte[] encryptedToken = response.getEncryptedVerifyToken().orElse(null);
             if (encryptedToken == null) {
-                logger.warning("Missing verify token from " + session.username);
+                logger.warning("Отсутствует проверочный токен от " + session.username);
                 resolve(session, false, null);
                 return;
             }
@@ -244,7 +249,7 @@ public class PremiumPacketListener extends PacketListenerAbstract {
             session.channel.pipeline().addBefore("splitter", "premium-decrypt", new CipherDecoder(decryptCipher));
 
             if (!java.security.MessageDigest.isEqual(session.verifyToken, verifyToken)) {
-                logger.warning("Verify token mismatch for " + session.username);
+                logger.warning("Несовпадение проверочного токена для " + session.username);
                 resolve(session, false, null);
                 return;
             }
@@ -252,7 +257,7 @@ public class PremiumPacketListener extends PacketListenerAbstract {
             session.state = State.VERIFYING;
             verifyAsync(session, sharedSecret);
         } catch (Exception e) {
-            logger.warning("Failed to handle encryption response for " + session.username + ": " + e.getMessage());
+            logger.warning("Не удалось обработать ответ на шифрование для " + session.username + ": " + e.getMessage());
             resolve(session, false, null);
         }
     }
@@ -262,7 +267,7 @@ public class PremiumPacketListener extends PacketListenerAbstract {
         try {
             serverHash = encryptionManager.computeServerHash(sharedSecret);
         } catch (Exception e) {
-            logger.warning("Failed to compute server hash for " + session.username + ": " + e.getMessage());
+            logger.warning("Не удалось вычислить хеш сервера для " + session.username + ": " + e.getMessage());
             resolve(session, false, null);
             return;
         }
@@ -284,17 +289,21 @@ public class PremiumPacketListener extends PacketListenerAbstract {
                         return;
                     }
                     if (result == null) {
-                        logger.info("Premium verification failed for " + session.username);
+                        logger.info("Проверка лицензии не пройдена для " + session.username);
                         resolve(session, false, null);
                         return;
                     }
                     if (premiumVerifier == null || !premiumVerifier.test(session.username, result.mojangUUID())) {
-                        logger.info("Premium account " + session.username
-                                + " is not linked to this player, falling back to password");
-                        resolve(session, false, null);
-                        return;
+                        if (linkCompleter == null || !linkCompleter.test(session.username, result.mojangUUID())) {
+                            logger.info("Премиум-аккаунт " + session.username
+                                    + " не привязан к этому игроку, используется вход по паролю");
+                            resolve(session, false, null);
+                            return;
+                        }
+                        logger.info("Премиум-аккаунт " + session.username
+                                + " привязан после проверки лицензии (" + result.mojangUUID() + ")");
                     }
-                    logger.info("Premium verified: " + session.username + " (" + result.mojangUUID() + ")");
+                    logger.info("Премиум-аккаунт подтверждён: " + session.username + " (" + result.mojangUUID() + ")");
                     resolve(session, true, result.mojangUUID());
                 });
             } catch (RejectedExecutionException ignored) {
