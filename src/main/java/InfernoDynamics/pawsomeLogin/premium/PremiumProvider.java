@@ -26,7 +26,7 @@ public class PremiumProvider {
     }
 
     public PremiumUser getUserForName(String name) {
-        String lowerName = name.toLowerCase();
+        String lowerName = name.toLowerCase(java.util.Locale.ROOT);
 
         Long timestamp = cacheTimestamps.get(lowerName);
         if (timestamp != null && System.currentTimeMillis() - timestamp < CACHE_TTL) {

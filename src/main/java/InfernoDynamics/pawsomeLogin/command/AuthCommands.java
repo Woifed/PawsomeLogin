@@ -8,7 +8,6 @@ import InfernoDynamics.pawsomeLogin.storage.AccountStore;
 import InfernoDynamics.pawsomeLogin.storage.DatabaseManager;
 import InfernoDynamics.pawsomeLogin.storage.PlayerData;
 import org.bukkit.Bukkit;
-import org.bukkit.OfflinePlayer;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -271,8 +270,7 @@ public class AuthCommands {
     }
 
     private boolean resetPassword(String username) {
-        OfflinePlayer offlinePlayer = Bukkit.getOfflinePlayer(username);
-        UUID uuid = offlinePlayer.getUniqueId();
+        UUID uuid = accounts.findUuidByName(username);
 
         if (accounts.contains(uuid)) {
             try {

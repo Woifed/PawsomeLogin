@@ -4,6 +4,7 @@ import InfernoDynamics.pawsomeLogin.auth.PlayerStateStore;
 import InfernoDynamics.pawsomeLogin.captcha.CaptchaManager;
 import InfernoDynamics.pawsomeLogin.limbo.LimboManager;
 import InfernoDynamics.pawsomeLogin.message.MessageService;
+import io.papermc.paper.event.player.AsyncChatEvent;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -82,6 +83,22 @@ public class RestrictionListener implements Listener {
             event.setCancelled(true);
             player.sendMessage(messages.msg("error.cannot-drop-items"));
         }
+    }
+
+    @EventHandler(priority = EventPriority.LOW, ignoreCancelled = true)
+    public void onPlayerChat(AsyncChatEvent event) {
+        Player player = event.getPlayer();
+        UUID uuid = player.getUniqueId();
+
+        if (player.getWorld().equals(limbo.getLimboWorld()) || !states.isAuthenticated(uuid)) {
+            event.setCancelled(true);
+            return;
+        }
+
+        event.viewers().removeIf(viewer ->
+                viewer instanceof Player target
+                        && (target.getWorld().equals(limbo.getLimboWorld())
+                        || !states.isAuthenticated(target.getUniqueId())));
     }
 
     @EventHandler

@@ -6,7 +6,6 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.sql.SQLException;
 import java.util.Collection;
-import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -58,20 +57,20 @@ public class AccountStore {
     public void put(UUID uuid, PlayerData data) {
         cache.put(uuid, data);
         if (data != null && data.username != null && !data.username.isEmpty()) {
-            usernameIndex.put(data.username.toLowerCase(Locale.ROOT), uuid);
+            usernameIndex.put(data.username, uuid);
         }
     }
 
     public PlayerData remove(UUID uuid) {
         PlayerData removed = cache.remove(uuid);
         if (removed != null && removed.username != null) {
-            usernameIndex.remove(removed.username.toLowerCase(Locale.ROOT), uuid);
+            usernameIndex.remove(removed.username, uuid);
         }
         return removed;
     }
 
     public PlayerData findByName(String username) {
-        UUID rowUuid = usernameIndex.get(username.toLowerCase(Locale.ROOT));
+        UUID rowUuid = usernameIndex.get(username);
         if (rowUuid != null) {
             PlayerData data = cache.get(rowUuid);
             if (data != null) {
@@ -103,12 +102,12 @@ public class AccountStore {
     }
 
     public void setPendingPremiumLink(UUID playerUuid, String username) {
-        pendingPremiumLinks.put(username.toLowerCase(Locale.ROOT),
+        pendingPremiumLinks.put(username,
                 new PendingPremiumLink(playerUuid, username, System.currentTimeMillis()));
     }
 
     public boolean hasPendingPremiumLink(String username) {
-        String key = username.toLowerCase(Locale.ROOT);
+        String key = username;
         PendingPremiumLink pending = pendingPremiumLinks.get(key);
         if (pending == null) {
             return false;
@@ -121,11 +120,11 @@ public class AccountStore {
     }
 
     public void clearPendingPremiumLink(String username) {
-        pendingPremiumLinks.remove(username.toLowerCase(Locale.ROOT));
+        pendingPremiumLinks.remove(username);
     }
 
     public boolean completePendingPremiumLink(String username, UUID premiumUuid) {
-        String key = username.toLowerCase(Locale.ROOT);
+        String key = username;
         PendingPremiumLink pending = pendingPremiumLinks.get(key);
         if (pending == null || System.currentTimeMillis() - pending.timestamp() > PENDING_LINK_TTL_MS) {
             pendingPremiumLinks.remove(key);
@@ -171,7 +170,7 @@ public class AccountStore {
     }
 
     public UUID findUuidByName(String username) {
-        UUID rowUuid = usernameIndex.get(username.toLowerCase(Locale.ROOT));
+        UUID rowUuid = usernameIndex.get(username);
         return rowUuid != null ? rowUuid : offlineUuid(username);
     }
 
@@ -182,12 +181,12 @@ public class AccountStore {
         if (data == null) {
             return;
         }
-        if (data.username != null && data.username.equalsIgnoreCase(name)) {
+        if (data.username != null && data.username.equals(name)) {
             return;
         }
 
         cache.put(uuid, new PlayerData(data.passwordHash, data.premiumUUID, name));
-        usernameIndex.put(name.toLowerCase(Locale.ROOT), uuid);
+        usernameIndex.put(name, uuid);
 
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
             try {
@@ -208,7 +207,7 @@ public class AccountStore {
         for (Map.Entry<UUID, PlayerData> entry : cache.entrySet()) {
             String name = entry.getValue().username;
             if (name != null && !name.isEmpty()) {
-                usernameIndex.put(name.toLowerCase(Locale.ROOT), entry.getKey());
+                usernameIndex.put(name, entry.getKey());
             }
         }
     }
