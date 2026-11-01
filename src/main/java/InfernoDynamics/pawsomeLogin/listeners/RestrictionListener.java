@@ -104,6 +104,7 @@ public class RestrictionListener implements Listener {
     @EventHandler
     public void onPlayerCommand(PlayerCommandPreprocessEvent event) {
         Player player = event.getPlayer();
+        if (states.isAuthenticated(player.getUniqueId())) return;
         if (!player.getWorld().equals(limbo.getLimboWorld())) return;
 
         String cmd = event.getMessage().split(" ")[0].substring(1).toLowerCase();

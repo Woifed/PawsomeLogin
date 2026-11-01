@@ -48,8 +48,8 @@ info:
   use-register: "<b><gradient:#FFDEF0:#FFA5EA>Используйте /register для регистрации</gradient></b>"
   use-login-cmd: "<b><gradient:#FFDEF0:#FFA5EA>Пожалуйста, войдите с помощью /login <пароль></gradient></b>"
   use-register-cmd: "<b><gradient:#FFDEF0:#FFA5EA>Пожалуйста, зарегистрируйтесь с помощью /register <пароль> <подтверждение></gradient></b>"
-  premium-link-confirm: "<b><gradient:#FFDEF0:#FFA5EA>Подтвердите привязку премиум аккаунта — требуется лицензия Minecraft. После подтверждения вас кикнет для проверки лицензии: <click:run_command:'/premium confirm link'><hover:show_text:'Нажмите, чтобы подтвердить'><underline><green>[Подтвердить]</green></underline></hover></click></gradient></b>"
-  premium-unlink-confirm: "<b><gradient:#FFDEF0:#FFA5EA>Подтвердите отвязку премиум аккаунта: <click:run_command:'/premium confirm unlink'><hover:show_text:'Нажмите, чтобы подтвердить'><underline><green>[Подтвердить]</green></underline></hover></click></gradient></b>"
+  premium-link-confirm: "<b><gradient:#FFDEF0:#FFA5EA>Подтвердите привязку премиум аккаунта — требуется лицензия Minecraft. После подтверждения вас кикнет для проверки лицензии: <click:run_command:'/premium confirm link'><hover:show_text:'Нажмите, чтобы подтвердить'><green>[Подтвердить]</green></underline></hover></click></gradient></b>"
+  premium-unlink-confirm: "<b><gradient:#FFDEF0:#FFA5EA>Подтвердите отвязку премиум аккаунта: <click:run_command:'/premium confirm unlink'><hover:show_text:'Нажмите, чтобы подтвердить'><green>[Подтвердить]</green></underline></hover></click></gradient></b>"
 captcha:
   please-pass: "<b><gradient:#FFDEF0:#FFA5EA>Пожалуйста, пройдите капчу!</gradient></b>"
   first-pass: "<b><gradient:#FFDEF0:#FFA5EA>Сначала пройдите капчу!</gradient></b>"
