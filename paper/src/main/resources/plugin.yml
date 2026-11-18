@@ -1,0 +1,36 @@
+name: PawsomeLogin
+version: '2.0.0'
+main: InfernoDynamics.pawsomeLogin.PawsomeLogin
+api-version: '1.21'
+commands:
+  register:
+    description: Регистрация нового аккаунта
+    aliases: [reg]
+  login:
+    description: Вход в аккаунт
+    aliases: [l]
+  changepassword:
+    description: Смена пароля
+    aliases: [changepas]
+  resetpassword:
+    description: Сброс пароля игрока
+    permission: pawsomelogin.resetpassword
+    aliases: [unregister, deletepassword]
+  premium:
+    description: Привязка/отвязка премиум-аккаунта
+    aliases: []
+softdepend: [packetevents, LuckPerms]
+libraries:
+  - org.xerial:sqlite-jdbc:3.42.0.0
+  - de.mkammerer:argon2-jvm:2.11
+  - org.apache.logging.log4j:log4j-core:2.25.1
+  - com.google.code.gson:gson:2.11.0
+permissions:
+  pawsomelogin.resetpassword:
+    default: op
+  pawsomelogin.premium:
+    description: Роль премиум-игроков
+    default: false
+  pawsomelogin.premium.unlink.other:
+    description: Отвязка премиум-аккаунта других игроков
+    default: op
