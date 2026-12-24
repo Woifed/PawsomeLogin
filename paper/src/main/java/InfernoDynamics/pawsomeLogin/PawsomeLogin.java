@@ -22,6 +22,7 @@ import InfernoDynamics.pawsomeLogin.listeners.RestrictionListener;
 import InfernoDynamics.pawsomeLogin.log.LogFilterManager;
 import InfernoDynamics.pawsomeLogin.platform.PaperPlatform;
 import InfernoDynamics.pawsomeLogin.premium.PremiumService;
+import org.bstats.bukkit.Metrics;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
@@ -129,6 +130,9 @@ public class PawsomeLogin extends JavaPlugin implements TabExecutor {
 
         cleanupTask = platform.scheduleRepeating(sessionManager::cleanupExpired,
                 5, 5, TimeUnit.MINUTES);
+
+        int pluginId = 36259;
+        Metrics metrics = new Metrics(this, pluginId);
     }
 
     @Override

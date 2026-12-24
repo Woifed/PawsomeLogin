@@ -45,7 +45,7 @@ import java.util.concurrent.TimeUnit;
 @Plugin(
         id = "pawsomelogin-velocity",
         name = "PawsomeLogin-Velocity",
-        version = "2.0.0",
+        version = "2.0.1",
         description = "Password and premium authentication on the Velocity proxy",
         authors = {"InfernoDynamics"},
         dependencies = {
