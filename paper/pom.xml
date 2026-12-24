@@ -10,7 +10,7 @@
         <version>2.0.1</version>
     </parent>
 
-    <artifactId>pawsomelogin-paper</artifactId>
+    <artifactId>PawsomeLogin-Paper</artifactId>
     <packaging>jar</packaging>
 
     <name>PawsomeLogin-Paper</name>

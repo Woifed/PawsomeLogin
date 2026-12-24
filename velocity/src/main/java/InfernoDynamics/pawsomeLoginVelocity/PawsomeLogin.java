@@ -31,6 +31,7 @@ import com.velocitypowered.api.plugin.Plugin;
 import com.velocitypowered.api.plugin.Dependency;
 import com.velocitypowered.api.plugin.annotation.DataDirectory;
 import com.velocitypowered.api.proxy.ProxyServer;
+import org.bstats.velocity.Metrics;
 import org.slf4j.Logger;
 
 import java.io.IOException;
@@ -58,6 +59,8 @@ public class PawsomeLogin {
     private final ProxyServer server;
     private final Logger logger;
     private final Path dataDirectory;
+    private final Metrics.Factory metricsFactory;
+    private Metrics metrics;
 
     private final ExecutorService authExecutor = Executors.newFixedThreadPool(2, runnable -> {
         Thread thread = new Thread(runnable, "PawsomeLogin-Auth");
@@ -83,10 +86,14 @@ public class PawsomeLogin {
     private CommandManager commandManager;
 
     @Inject
-    public PawsomeLogin(ProxyServer server, Logger logger, @DataDirectory Path dataDirectory) {
+    public PawsomeLogin(ProxyServer server,
+                        Logger logger,
+                        @DataDirectory Path dataDirectory,
+                        Metrics.Factory metricsFactory) {
         this.server = server;
         this.logger = logger;
         this.dataDirectory = dataDirectory;
+        this.metricsFactory = metricsFactory;
     }
 
     @Subscribe
@@ -189,6 +196,9 @@ public class PawsomeLogin {
                 .delay(5, TimeUnit.MINUTES)
                 .repeat(5, TimeUnit.MINUTES)
                 .schedule();
+
+        int pluginId = 36259;
+        metrics = metricsFactory.make(this, pluginId);
 
         logger.info("PawsomeLogin включён (Velocity, Minecraft 1.21.11)");
     }

@@ -10,7 +10,7 @@
         <version>2.0.1</version>
     </parent>
 
-    <artifactId>pawsomelogin-velocity</artifactId>
+    <artifactId>PawsomeLogin-Velocity</artifactId>
     <packaging>jar</packaging>
 
     <name>PawsomeLogin-Velocity</name>
